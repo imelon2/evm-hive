@@ -1,0 +1,6 @@
+evm-hive
+/bin/
+*.log
+*.out
+.idea/
+.vscode/

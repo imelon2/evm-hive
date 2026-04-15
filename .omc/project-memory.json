@@ -1,0 +1,347 @@
+{
+  "version": "1.0.0",
+  "lastScanned": 1776215398132,
+  "projectRoot": "/home/choi/projects/danal/evm-hive",
+  "techStack": {
+    "languages": [
+      {
+        "name": "Go",
+        "version": null,
+        "confidence": "high",
+        "markers": [
+          "go.mod"
+        ]
+      }
+    ],
+    "frameworks": [],
+    "packageManager": "go",
+    "runtime": null
+  },
+  "build": {
+    "buildCommand": null,
+    "testCommand": null,
+    "lintCommand": null,
+    "devCommand": null,
+    "scripts": {}
+  },
+  "conventions": {
+    "namingStyle": null,
+    "importStyle": null,
+    "testPattern": null,
+    "fileOrganization": null
+  },
+  "structure": {
+    "isMonorepo": false,
+    "workspaces": [],
+    "mainDirectories": [
+      "docs"
+    ],
+    "gitBranches": null
+  },
+  "customNotes": [],
+  "directoryMap": {
+    "cmd": {
+      "path": "cmd",
+      "purpose": null,
+      "fileCount": 0,
+      "lastAccessed": 1776215398126,
+      "keyFiles": []
+    },
+    "configs": {
+      "path": "configs",
+      "purpose": null,
+      "fileCount": 0,
+      "lastAccessed": 1776215398128,
+      "keyFiles": []
+    },
+    "docs": {
+      "path": "docs",
+      "purpose": "Documentation",
+      "fileCount": 0,
+      "lastAccessed": 1776215398129,
+      "keyFiles": []
+    },
+    "internal": {
+      "path": "internal",
+      "purpose": null,
+      "fileCount": 0,
+      "lastAccessed": 1776215398129,
+      "keyFiles": []
+    },
+    "testdata": {
+      "path": "testdata",
+      "purpose": null,
+      "fileCount": 0,
+      "lastAccessed": 1776215398129,
+      "keyFiles": []
+    },
+    "internal/config": {
+      "path": "internal/config",
+      "purpose": "Configuration files",
+      "fileCount": 0,
+      "lastAccessed": 1776215398131,
+      "keyFiles": []
+    }
+  },
+  "hotPaths": [
+    {
+      "path": "internal/funding/funding_test.go",
+      "accessCount": 23,
+      "lastAccessed": 1776218305386,
+      "type": "file"
+    },
+    {
+      "path": "internal/config/config.go",
+      "accessCount": 16,
+      "lastAccessed": 1776218313278,
+      "type": "file"
+    },
+    {
+      "path": "internal/wallet/wallet.go",
+      "accessCount": 15,
+      "lastAccessed": 1776217983201,
+      "type": "file"
+    },
+    {
+      "path": "internal/sender/loop.go",
+      "accessCount": 14,
+      "lastAccessed": 1776218304874,
+      "type": "file"
+    },
+    {
+      "path": "internal/funding/funding.go",
+      "accessCount": 13,
+      "lastAccessed": 1776218304427,
+      "type": "file"
+    },
+    {
+      "path": "internal/sender/loop_test.go",
+      "accessCount": 13,
+      "lastAccessed": 1776218305659,
+      "type": "file"
+    },
+    {
+      "path": "internal/tui/tty.go",
+      "accessCount": 12,
+      "lastAccessed": 1776217457087,
+      "type": "file"
+    },
+    {
+      "path": "internal/runner/runner.go",
+      "accessCount": 11,
+      "lastAccessed": 1776218310092,
+      "type": "file"
+    },
+    {
+      "path": "",
+      "accessCount": 10,
+      "lastAccessed": 1776217469364,
+      "type": "directory"
+    },
+    {
+      "path": "internal/runner/runner_test.go",
+      "accessCount": 10,
+      "lastAccessed": 1776218067120,
+      "type": "file"
+    },
+    {
+      "path": "internal/readrpc/client.go",
+      "accessCount": 10,
+      "lastAccessed": 1776218310929,
+      "type": "file"
+    },
+    {
+      "path": "internal/readrpc/resolver.go",
+      "accessCount": 9,
+      "lastAccessed": 1776218032120,
+      "type": "file"
+    },
+    {
+      "path": "internal/rate/rate.go",
+      "accessCount": 9,
+      "lastAccessed": 1776218309630,
+      "type": "file"
+    },
+    {
+      "path": "internal/sender/probe.go",
+      "accessCount": 9,
+      "lastAccessed": 1776218311771,
+      "type": "file"
+    },
+    {
+      "path": "internal/readrpc/scheduler_test.go",
+      "accessCount": 8,
+      "lastAccessed": 1776217429117,
+      "type": "file"
+    },
+    {
+      "path": "internal/tui/tui.go",
+      "accessCount": 8,
+      "lastAccessed": 1776217452356,
+      "type": "file"
+    },
+    {
+      "path": "internal/tui/ndjson.go",
+      "accessCount": 8,
+      "lastAccessed": 1776217452572,
+      "type": "file"
+    },
+    {
+      "path": "internal/runner/metrics.go",
+      "accessCount": 8,
+      "lastAccessed": 1776217457891,
+      "type": "file"
+    },
+    {
+      "path": "cmd/evm-hive/main.go",
+      "accessCount": 8,
+      "lastAccessed": 1776218312178,
+      "type": "file"
+    },
+    {
+      "path": "internal/readrpc/scheduler.go",
+      "accessCount": 7,
+      "lastAccessed": 1776217451468,
+      "type": "file"
+    },
+    {
+      "path": "go.mod",
+      "accessCount": 7,
+      "lastAccessed": 1776217693174,
+      "type": "file"
+    },
+    {
+      "path": "internal/tui/ndjson_test.go",
+      "accessCount": 6,
+      "lastAccessed": 1776217527516,
+      "type": "file"
+    },
+    {
+      "path": "internal/sender/probe_test.go",
+      "accessCount": 6,
+      "lastAccessed": 1776217960959,
+      "type": "file"
+    },
+    {
+      "path": "internal/config/config_test.go",
+      "accessCount": 5,
+      "lastAccessed": 1776218007521,
+      "type": "file"
+    },
+    {
+      "path": "internal/multicall3/multicall3.go",
+      "accessCount": 5,
+      "lastAccessed": 1776218020623,
+      "type": "file"
+    },
+    {
+      "path": "internal/multicall3/multicall3_test.go",
+      "accessCount": 4,
+      "lastAccessed": 1776215964906,
+      "type": "file"
+    },
+    {
+      "path": "internal/tui/tui_test.go",
+      "accessCount": 4,
+      "lastAccessed": 1776217167098,
+      "type": "file"
+    },
+    {
+      "path": "internal/sender/params.go",
+      "accessCount": 4,
+      "lastAccessed": 1776217454994,
+      "type": "file"
+    },
+    {
+      "path": "internal/readrpc/resolver_test.go",
+      "accessCount": 3,
+      "lastAccessed": 1776216203343,
+      "type": "file"
+    },
+    {
+      "path": "internal/wallet/wallet_test.go",
+      "accessCount": 3,
+      "lastAccessed": 1776217428342,
+      "type": "file"
+    },
+    {
+      "path": "internal/rate/rate_test.go",
+      "accessCount": 3,
+      "lastAccessed": 1776217692805,
+      "type": "file"
+    },
+    {
+      "path": "internal/runner/metrics_test.go",
+      "accessCount": 2,
+      "lastAccessed": 1776216979597,
+      "type": "file"
+    },
+    {
+      "path": "configs/example-eth.yml",
+      "accessCount": 2,
+      "lastAccessed": 1776217450408,
+      "type": "file"
+    },
+    {
+      "path": "configs/example-rawcall.yml",
+      "accessCount": 2,
+      "lastAccessed": 1776217450784,
+      "type": "file"
+    },
+    {
+      "path": "README.md",
+      "accessCount": 2,
+      "lastAccessed": 1776217451726,
+      "type": "file"
+    },
+    {
+      "path": "internal/metrics/metrics.go",
+      "accessCount": 2,
+      "lastAccessed": 1776217452967,
+      "type": "file"
+    },
+    {
+      "path": "internal/transport/transport.go",
+      "accessCount": 2,
+      "lastAccessed": 1776218310574,
+      "type": "file"
+    },
+    {
+      "path": ".golangci.yml",
+      "accessCount": 1,
+      "lastAccessed": 1776215450810,
+      "type": "file"
+    },
+    {
+      "path": "configs/example-erc20.yml",
+      "accessCount": 1,
+      "lastAccessed": 1776216592318,
+      "type": "file"
+    },
+    {
+      "path": "configs/example-deploy.yml",
+      "accessCount": 1,
+      "lastAccessed": 1776216614951,
+      "type": "file"
+    },
+    {
+      "path": "docs/qa-smoke.md",
+      "accessCount": 1,
+      "lastAccessed": 1776216637120,
+      "type": "file"
+    },
+    {
+      "path": "internal/config/examples_test.go",
+      "accessCount": 1,
+      "lastAccessed": 1776216644895,
+      "type": "file"
+    },
+    {
+      "path": "internal/rate",
+      "accessCount": 1,
+      "lastAccessed": 1776217527557,
+      "type": "directory"
+    }
+  ],
+  "userDirectives": []
+}
