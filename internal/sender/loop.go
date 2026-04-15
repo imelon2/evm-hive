@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/danal/evm-hive/internal/rate"
@@ -29,6 +31,7 @@ type SendClient interface {
 	HeaderByNumber(ctx context.Context, number *big.Int) (*types.Header, error)
 	SuggestGasPrice(ctx context.Context) (*big.Int, error)
 	SuggestGasTipCap(ctx context.Context) (*big.Int, error)
+	TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error)
 }
 
 // LoopConfig holds configuration for the sender loop.
@@ -38,6 +41,10 @@ type LoopConfig struct {
 	SendTimeoutMs     int    // >= 1; wraps each SendTransaction
 	InflightPerWallet int    // >= 1; per-wallet in-flight semaphore capacity
 	HeaderRefreshMs   int    // default 2000; how often we re-fetch head/gas hints
+	SkipHeadRefresh   bool   // when true, disables head/fee refresher goroutine entirely
+	WaitForReceipt    bool   // default false; when true, wait for receipt before recording ok/fail
+	ReceiptTimeoutMs  int    // default 30000; only consulted when WaitForReceipt=true
+	ReceiptPollMs     int    // default 500;   only consulted when WaitForReceipt=true
 }
 
 // atomicHead holds an atomically stored *types.Header.
@@ -80,6 +87,17 @@ func Run(
 	if cfg.HeaderRefreshMs <= 0 {
 		cfg.HeaderRefreshMs = 2000
 	}
+	if cfg.WaitForReceipt {
+		if cfg.ReceiptTimeoutMs <= 0 {
+			cfg.ReceiptTimeoutMs = 30000
+		}
+		if cfg.ReceiptPollMs <= 0 {
+			cfg.ReceiptPollMs = 500
+		}
+		if cfg.ReceiptPollMs > cfg.ReceiptTimeoutMs {
+			return nil, fmt.Errorf("sender: LoopConfig.ReceiptPollMs (%d) must be <= ReceiptTimeoutMs (%d)", cfg.ReceiptPollMs, cfg.ReceiptTimeoutMs)
+		}
+	}
 
 	// Shared atomic state for head and gas hints.
 	var headPtr atomicHead
@@ -95,25 +113,22 @@ func Run(
 			headPtr.v.Store(h)
 		}
 
-		if cfg.TxType == TxTypeEIP1559 {
-			tip, err := client.SuggestGasTipCap(ctx)
-			if err != nil {
-				log.Printf("sender: head refresher: SuggestGasTipCap: %v", err)
-			} else {
-				tipCapPtr.v.Store(tip)
-			}
+		// Fetch both hints unconditionally so per-tx params.txType overrides
+		// (eip1559 ↔ legacy) always have the right fee value available at
+		// build time, regardless of the probe's result.
+		tip, err := client.SuggestGasTipCap(ctx)
+		if err != nil {
+			log.Printf("sender: head refresher: SuggestGasTipCap: %v", err)
 		} else {
-			gp, err := client.SuggestGasPrice(ctx)
-			if err != nil {
-				log.Printf("sender: head refresher: SuggestGasPrice: %v", err)
-			} else {
-				gasPricePtr.v.Store(gp)
-			}
+			tipCapPtr.v.Store(tip)
+		}
+		gp, err := client.SuggestGasPrice(ctx)
+		if err != nil {
+			log.Printf("sender: head refresher: SuggestGasPrice: %v", err)
+		} else {
+			gasPricePtr.v.Store(gp)
 		}
 	}
-
-	// Eager first fetch before any wallet goroutine starts sending.
-	doFetch()
 
 	sendTimeout := time.Duration(cfg.SendTimeoutMs) * time.Millisecond
 	refreshInterval := time.Duration(cfg.HeaderRefreshMs) * time.Millisecond
@@ -125,21 +140,26 @@ func Run(
 	var walletWg sync.WaitGroup
 	var wg sync.WaitGroup
 
-	// Head refresher goroutine — exits on parent ctx OR once all wallets are done.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		ticker := time.NewTicker(refreshInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-walletsCtx.Done():
-				return
-			case <-ticker.C:
-				doFetch()
+	if !cfg.SkipHeadRefresh {
+		// Eager first fetch before any wallet goroutine starts sending.
+		doFetch()
+
+		// Head refresher goroutine — exits on parent ctx OR once all wallets are done.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(refreshInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-walletsCtx.Done():
+					return
+				case <-ticker.C:
+					doFetch()
+				}
 			}
-		}
-	}()
+		}()
+	}
 
 	// Per-wallet goroutines.
 	for _, w := range pool {
@@ -207,7 +227,34 @@ func Run(
 				}
 
 				if sendErr != nil {
+					if !sendErrIsReplay(sendErr) {
+						w.NonceTracker().Rollback()
+					}
 					metrics.RecordFail()
+					gov.Done(ctx)
+					continue
+				}
+
+				if cfg.WaitForReceipt {
+					receiptTimeout := time.Duration(cfg.ReceiptTimeoutMs) * time.Millisecond
+					receiptPoll := time.Duration(cfg.ReceiptPollMs) * time.Millisecond
+					receiptCtx, receiptCancel := context.WithTimeout(ctx, receiptTimeout)
+					receipt, recErr := WaitForReceipt(receiptCtx, client, signed.Hash(), receiptPoll, receiptTimeout)
+					receiptCancel()
+
+					if ctx.Err() != nil {
+						// Shutdown during receipt poll — no metric.
+						gov.Done(ctx)
+						return
+					}
+
+					if recErr != nil {
+						metrics.RecordFail()
+					} else if receipt.Status == 0 {
+						metrics.RecordFail()
+					} else {
+						metrics.RecordOk()
+					}
 				} else {
 					metrics.RecordOk()
 				}
@@ -225,4 +272,17 @@ func Run(
 
 	wait = func() { wg.Wait() }
 	return wait, nil
+}
+
+// sendErrIsReplay reports whether the error suggests the tx (or a tx with this
+// nonce) was already accepted by the node, meaning the local nonce should NOT
+// be rolled back.
+func sendErrIsReplay(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already known") ||
+		strings.Contains(msg, "nonce too low") ||
+		strings.Contains(msg, "replacement transaction underpriced")
 }

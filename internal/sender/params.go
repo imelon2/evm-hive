@@ -42,6 +42,29 @@ func getBigIntDecimal(params map[string]any, key string, dflt *big.Int) (*big.In
 	return n, nil
 }
 
+// getBigIntDecimalAny returns the decimal value of the first matching alias key,
+// or dflt if none of the keys are present.  If a key is present but its value
+// cannot be parsed as a decimal integer, an error is returned naming all tried keys.
+// Useful for user-facing aliases like nativeValue ↔ value.
+func getBigIntDecimalAny(params map[string]any, keys []string, dflt *big.Int) (*big.Int, error) {
+	for _, key := range keys {
+		v, ok := params[key]
+		if !ok {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("sender: params.%s: expected string, got %T (tried keys: %s)", key, v, strings.Join(keys, ", "))
+		}
+		n := new(big.Int)
+		if _, ok2 := n.SetString(s, 10); !ok2 {
+			return nil, fmt.Errorf("sender: params.%s: invalid decimal integer %q (tried keys: %s)", key, s, strings.Join(keys, ", "))
+		}
+		return n, nil
+	}
+	return dflt, nil
+}
+
 // getHexBytes retrieves a 0x-prefixed hex byte slice from params map by key.
 // Returns an error if the key is missing or the value cannot be decoded.
 func getHexBytes(params map[string]any, key string) ([]byte, error) {

@@ -2,12 +2,14 @@ package sender
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 
@@ -33,6 +35,9 @@ type fakeClient struct {
 	headerCalls   int
 	tipCapCalls   int
 	gasPriceCalls int
+
+	// receiptFn is called by TransactionReceipt if non-nil; otherwise returns Status=1 instantly.
+	receiptFn func(ctx context.Context, hash common.Hash) (*types.Receipt, error)
 }
 
 func newFakeClient() *fakeClient {
@@ -91,6 +96,16 @@ func (c *fakeClient) SuggestGasTipCap(ctx context.Context) (*big.Int, error) {
 	return big.NewInt(1_500_000_000), nil
 }
 
+func (c *fakeClient) TransactionReceipt(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+	c.mu.Lock()
+	fn := c.receiptFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, hash)
+	}
+	return &types.Receipt{Status: 1}, nil
+}
+
 // ─── stub Builder ─────────────────────────────────────────────────────────────
 
 // stubBuilder returns a simple legacy tx each time, regardless of BuildContext.
@@ -101,6 +116,8 @@ type stubBuilder struct {
 	firstBC    BuildContext
 	buildCount atomic.Int64
 }
+
+func (b *stubBuilder) HasStaticFees() bool { return false }
 
 func (b *stubBuilder) Build(ctx context.Context, w *wallet.Wallet, bc BuildContext) (*types.Transaction, error) {
 	b.buildCount.Add(1)
@@ -372,6 +389,370 @@ func TestRun_HeadRefresherEagerFetch(t *testing.T) {
 	}
 	if firstBC.Head == nil {
 		t.Error("first BuildContext.Head is nil; eager fetch did not populate head before Build")
+	}
+}
+
+// ─── TestRun_SkipHeadRefresh_NoFetches ───────────────────────────────────────
+
+func TestRun_SkipHeadRefresh_NoFetches(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 10})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+
+	client := newFakeClient()
+	pool := makeWallets(t, 1)
+	builder := &stubBuilder{}
+	metrics := metrics.New()
+
+	cfg := defaultCfg()
+	cfg.SkipHeadRefresh = true
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, metrics)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait() did not return within 2s")
+	}
+
+	client.mu.Lock()
+	headerCalls := client.headerCalls
+	tipCapCalls := client.tipCapCalls
+	gasPriceCalls := client.gasPriceCalls
+	client.mu.Unlock()
+
+	if headerCalls != 0 {
+		t.Errorf("HeaderByNumber called %d times with SkipHeadRefresh=true, want 0", headerCalls)
+	}
+	if tipCapCalls != 0 {
+		t.Errorf("SuggestGasTipCap called %d times with SkipHeadRefresh=true, want 0", tipCapCalls)
+	}
+	if gasPriceCalls != 0 {
+		t.Errorf("SuggestGasPrice called %d times with SkipHeadRefresh=true, want 0", gasPriceCalls)
+	}
+}
+
+// ─── TestRun_WaitForReceipt tests ─────────────────────────────────────────────
+
+func waitReceiptCfg() LoopConfig {
+	cfg := defaultCfg()
+	cfg.InflightPerWallet = 1
+	cfg.WaitForReceipt = true
+	cfg.ReceiptTimeoutMs = 2000
+	cfg.ReceiptPollMs = 10
+	return cfg
+}
+
+func TestRun_WaitForReceipt_Serial(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 3})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+
+	client := newFakeClient()
+	client.receiptFn = func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+		time.Sleep(50 * time.Millisecond)
+		return &types.Receipt{Status: 1}, nil
+	}
+
+	pool := makeWallets(t, 1)
+	builder := &stubBuilder{}
+	m := metrics.New()
+	cfg := waitReceiptCfg()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, m)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait() did not return within 5s")
+	}
+	elapsed := time.Since(start)
+
+	snap := m.Snapshot()
+	if snap.SentTotal != 3 {
+		t.Errorf("SentTotal = %d, want 3", snap.SentTotal)
+	}
+	if snap.OkTotal != 3 {
+		t.Errorf("OkTotal = %d, want 3", snap.OkTotal)
+	}
+	if snap.FailTotal != 0 {
+		t.Errorf("FailTotal = %d, want 0", snap.FailTotal)
+	}
+	// Each receipt waits ~50ms; 3 receipts serial → at least 3×40ms = 120ms.
+	if elapsed < 3*40*time.Millisecond {
+		t.Errorf("elapsed %v too short; expected >= 120ms for 3 serial receipt waits", elapsed)
+	}
+}
+
+func TestRun_WaitForReceipt_RecordsFailOnStatusZero(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 3})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+
+	client := newFakeClient()
+	client.receiptFn = func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+		return &types.Receipt{Status: 0}, nil
+	}
+
+	pool := makeWallets(t, 1)
+	builder := &stubBuilder{}
+	m := metrics.New()
+	cfg := waitReceiptCfg()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, m)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait() did not return within 5s")
+	}
+
+	snap := m.Snapshot()
+	if snap.OkTotal != 0 {
+		t.Errorf("OkTotal = %d, want 0", snap.OkTotal)
+	}
+	if snap.FailTotal != 3 {
+		t.Errorf("FailTotal = %d, want 3", snap.FailTotal)
+	}
+}
+
+func TestRun_WaitForReceipt_RecordsFailOnReceiptTimeout(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 2})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+
+	client := newFakeClient()
+	// Always return not-found so receipt poll times out.
+	client.receiptFn = func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+		return nil, errors.New("not found")
+	}
+
+	pool := makeWallets(t, 1)
+	builder := &stubBuilder{}
+	m := metrics.New()
+	cfg := waitReceiptCfg()
+	cfg.ReceiptTimeoutMs = 100
+	cfg.ReceiptPollMs = 10
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, m)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait() did not return within 5s")
+	}
+
+	snap := m.Snapshot()
+	if snap.FailTotal != 2 {
+		t.Errorf("FailTotal = %d, want 2", snap.FailTotal)
+	}
+	if snap.OkTotal != 0 {
+		t.Errorf("OkTotal = %d, want 0", snap.OkTotal)
+	}
+}
+
+func TestRun_WaitForReceipt_FalseUnchanged(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 10})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+
+	client := newFakeClient()
+	pool := makeWallets(t, 1)
+	builder := &stubBuilder{}
+	m := metrics.New()
+	cfg := defaultCfg()
+	cfg.WaitForReceipt = false
+	cfg.InflightPerWallet = 1
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, m)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait() did not return within 5s")
+	}
+
+	snap := m.Snapshot()
+	if snap.OkTotal != 10 {
+		t.Errorf("OkTotal = %d, want 10", snap.OkTotal)
+	}
+	if snap.FailTotal != 0 {
+		t.Errorf("FailTotal = %d, want 0", snap.FailTotal)
+	}
+}
+
+func TestRun_WaitForReceipt_NonceRollbackOnSendFail(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 3})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+
+	client := newFakeClient()
+	client.sendErr = errors.New("some transport error")
+
+	pool := makeWallets(t, 1)
+	w := pool[0]
+	builder := &stubBuilder{}
+	m := metrics.New()
+	cfg := waitReceiptCfg()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	initialNonce := w.NonceTracker().Current()
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, m)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait() did not return within 5s")
+	}
+
+	// After 3 send failures with rollback, nonce must be back at initial.
+	finalNonce := w.NonceTracker().Current()
+	if finalNonce != initialNonce {
+		t.Errorf("nonce after 3 send failures = %d, want initial %d (rollback must restore nonce)", finalNonce, initialNonce)
+	}
+	if snap := m.Snapshot(); snap.FailTotal != 3 {
+		t.Errorf("FailTotal = %d, want 3", snap.FailTotal)
+	}
+}
+
+func TestRun_WaitForReceipt_NoRollbackOnReplayError(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 3})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+
+	client := newFakeClient()
+	client.sendErr = errors.New("nonce too low")
+
+	pool := makeWallets(t, 1)
+	w := pool[0]
+	builder := &stubBuilder{}
+	m := metrics.New()
+	cfg := waitReceiptCfg()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	initialNonce := w.NonceTracker().Current()
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, m)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait() did not return within 5s")
+	}
+
+	// With replay error (nonce too low), no rollback — nonce advanced 3 times.
+	finalNonce := w.NonceTracker().Current()
+	if finalNonce != initialNonce+3 {
+		t.Errorf("nonce after 3 replay errors = %d, want %d (no rollback)", finalNonce, initialNonce+3)
+	}
+}
+
+func TestRun_WaitForReceipt_CancelMidPoll(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "targetRps", TargetRps: 100})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+
+	client := newFakeClient()
+	// Receipt poll never completes — returns not-found indefinitely.
+	client.receiptFn = func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Second):
+			return &types.Receipt{Status: 1}, nil
+		}
+	}
+
+	pool := makeWallets(t, 1)
+	builder := &stubBuilder{}
+	m := metrics.New()
+	cfg := waitReceiptCfg()
+	cfg.ReceiptTimeoutMs = 5000
+	cfg.ReceiptPollMs = 50
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, m)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Cancel after 50ms.
+	time.AfterFunc(50*time.Millisecond, cancel)
+
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+
+	select {
+	case <-done:
+		// Goroutines exited within 500ms.
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("goroutines did not exit within 500ms after ctx cancel")
+	}
+
+	// No ok/fail metrics for the in-flight tx interrupted by cancel.
+	snap := m.Snapshot()
+	if snap.OkTotal != 0 {
+		t.Errorf("OkTotal = %d, want 0 (cancelled mid-poll must not record ok)", snap.OkTotal)
 	}
 }
 

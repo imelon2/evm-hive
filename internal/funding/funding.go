@@ -83,7 +83,7 @@ type RPCClient interface {
 }
 
 // Fund transfers NativeValue from masterKey to each pool wallet.
-// Uses direct transfers when len(pool) <= cfg.MulticallThreshold,
+// Uses direct transfers when len(pool) <= threshold (default 10),
 // otherwise Multicall3 chunks with batchSize = min(MulticallBatchCap, gasFit).
 func Fund(ctx context.Context, client RPCClient, cfg config.FundingConfig, masterKey *ecdsa.PrivateKey, pool []*wallet.Wallet, txType string) error {
 	// 1. Parse NativeValue.
@@ -107,15 +107,167 @@ func Fund(ctx context.Context, client RPCClient, cfg config.FundingConfig, maste
 		multicallAddr = multicall3.Address
 	}
 
-	threshold := cfg.MulticallThreshold
-	if threshold == 0 {
-		threshold = 10 // match default from WalletPoolConfig
-	}
-
-	if len(pool) <= threshold {
+	const defaultThreshold = 10
+	if len(pool) <= defaultThreshold {
 		return directTransfers(ctx, client, cfg, chainID, masterAddr, masterKey, pool, nativeValue, txType)
 	}
 	return multicallTransfers(ctx, client, cfg, chainID, masterAddr, masterKey, pool, nativeValue, txType, multicallAddr)
+}
+
+// FundSponsor funds each wallet in pool with cfg.NativeValue wei from masterKey
+// using Multicall3 aggregate3Value. Batches at a hard cap of 250 per tx. Never
+// uses direct transfers. Performs a master-balance pre-check before batch 1 and
+// fails loudly on partial-batch failure (no idempotency).
+func FundSponsor(ctx context.Context, client RPCClient, cfg config.FundingConfig, masterKey *ecdsa.PrivateKey, pool []*wallet.Wallet, txType string) error {
+	if len(pool) == 0 {
+		return fmt.Errorf("sponsor: pool must not be empty")
+	}
+
+	// 1. Parse NativeValue.
+	nativeValue := new(big.Int)
+	if _, ok := nativeValue.SetString(cfg.NativeValue, 10); !ok {
+		return fmt.Errorf("sponsor: invalid NativeValue %q", cfg.NativeValue)
+	}
+	if nativeValue.Sign() <= 0 {
+		return fmt.Errorf("sponsor: NativeValue must be > 0, got %s", cfg.NativeValue)
+	}
+
+	// 2. Resolve addresses and chainID.
+	chainID, err := client.ChainID(ctx)
+	if err != nil {
+		return fmt.Errorf("sponsor: get chainID: %w", err)
+	}
+	masterAddr := crypto.PubkeyToAddress(masterKey.PublicKey)
+	multicallAddr := multicall3.Address
+	if cfg.MulticallAddress != "" {
+		multicallAddr = common.HexToAddress(cfg.MulticallAddress)
+	}
+
+	// 3. Pre-check master balance.
+	totalValue := new(big.Int).Mul(nativeValue, big.NewInt(int64(len(pool))))
+	batchCount := int64((len(pool) + 249) / 250)
+	gasPrice, err := client.SuggestGasPrice(ctx)
+	if err != nil {
+		return fmt.Errorf("sponsor: SuggestGasPrice: %w", err)
+	}
+	gasBudget := new(big.Int).Mul(
+		new(big.Int).Mul(big.NewInt(batchCount), big.NewInt(int64(cfg.MaxGasPerBatch))),
+		gasPrice,
+	)
+	required := new(big.Int).Add(totalValue, gasBudget)
+	balance, err := client.BalanceAt(ctx, masterAddr, nil)
+	if err != nil {
+		return fmt.Errorf("sponsor: BalanceAt master: %w", err)
+	}
+	if balance.Cmp(required) < 0 {
+		return fmt.Errorf("sponsor: insufficient master balance: have %s wei, need ~%s wei (%d wallets × %s + gas budget)",
+			balance.String(), required.String(), len(pool), nativeValue.String())
+	}
+	log.Printf("sponsor: master balance check OK (balance=%s, required=%s)", balance.String(), required.String())
+
+	// 4. Batch at hard cap 250.
+	chunks := chunkWallets(pool, 250)
+	signer := types.LatestSignerForChainID(chainID)
+
+	for batchIdx, chunk := range chunks {
+		startIdx := batchIdx * 250
+		endIdx := startIdx + len(chunk) - 1
+
+		// 5a. Re-fetch nonce per batch.
+		nonce, err := client.PendingNonceAt(ctx, masterAddr)
+		if err != nil {
+			return sponsorBatchError(batchIdx, startIdx, endIdx, err, "get nonce")
+		}
+
+		// 5b. Build Call3Value entries.
+		calls := make([]multicall3.Call3Value, len(chunk))
+		for i, w := range chunk {
+			calls[i] = multicall3.Call3Value{
+				Target:       w.Address(),
+				AllowFailure: false,
+				Value:        new(big.Int).Set(nativeValue),
+				CallData:     nil,
+			}
+		}
+
+		// 5c. Encode calldata.
+		calldata, err := multicall3.EncodeAggregate3Value(calls)
+		if err != nil {
+			return sponsorBatchError(batchIdx, startIdx, endIdx, err, "encode calldata")
+		}
+
+		// 5d. Batch value.
+		batchValue := new(big.Int).Mul(nativeValue, big.NewInt(int64(len(chunk))))
+
+		// 5e. EstimateGas with conservative fallback.
+		gasLimit, err := client.EstimateGas(ctx, ethereum.CallMsg{
+			From:  masterAddr,
+			To:    &multicallAddr,
+			Value: batchValue,
+			Data:  calldata,
+		})
+		if err != nil {
+			fallback := multicallSponsorFallbackGas(len(chunk), cfg.MaxGasPerBatch)
+			log.Printf("sponsor: estimateGas batch %d fallback to %d: %v", batchIdx, fallback, err)
+			gasLimit = fallback
+		}
+
+		// 5f. Build tx.
+		tx, err := buildTx(ctx, client, cfg, chainID, masterAddr, &multicallAddr, batchValue, calldata, gasLimit, nonce, txType)
+		if err != nil {
+			return sponsorBatchError(batchIdx, startIdx, endIdx, err, "build tx")
+		}
+
+		// 5g. Sign.
+		signed, err := types.SignTx(tx, signer, masterKey)
+		if err != nil {
+			return sponsorBatchError(batchIdx, startIdx, endIdx, err, "sign tx")
+		}
+
+		// 5h. Send and wait for receipt.
+		if err := client.SendTransaction(ctx, signed); err != nil {
+			return sponsorPartialError(batchIdx, startIdx, endIdx, err)
+		}
+		receipt, err := waitForReceipt(ctx, client, signed.Hash(), receiptPollInterval, receiptTimeout)
+		if err != nil {
+			return sponsorPartialError(batchIdx, startIdx, endIdx, err)
+		}
+		if receipt.Status != 1 {
+			return sponsorPartialError(batchIdx, startIdx, endIdx,
+				fmt.Errorf("tx reverted (status=%d)", receipt.Status))
+		}
+	}
+
+	return verifyBalances(ctx, client, pool, nativeValue)
+}
+
+// multicallSponsorFallbackGas returns a conservative gas estimate for a batch
+// of size n, clamped to maxGasPerBatch.
+func multicallSponsorFallbackGas(n int, maxGasPerBatch uint64) uint64 {
+	estimate := uint64(n)*80_000 + 40_000
+	if estimate > maxGasPerBatch {
+		return maxGasPerBatch
+	}
+	return estimate
+}
+
+// sponsorBatchError wraps an error with batch context but without the
+// double-fund warning (used for pre-send failures).
+func sponsorBatchError(batchIdx, startIdx, endIdx int, err error, op string) error {
+	return fmt.Errorf("sponsor: batch %d (wallets [%d..%d]) %s failed: %w",
+		batchIdx, startIdx, endIdx, op, err)
+}
+
+// sponsorPartialError wraps a send/receipt failure with the Q3 loud partial
+// failure message. If batchIdx == 0, no double-fund warning is appended.
+func sponsorPartialError(batchIdx, startIdx, endIdx int, err error) error {
+	if batchIdx == 0 {
+		return fmt.Errorf("sponsor: batch %d (wallets [%d..%d]) failed: %w",
+			batchIdx, startIdx, endIdx, err)
+	}
+	prevEnd := startIdx - 1
+	return fmt.Errorf("sponsor: batch %d (wallets [%d..%d]) failed: %w; WARNING: batches 0..%d already succeeded — re-running will double-fund wallets [0..%d]",
+		batchIdx, startIdx, endIdx, err, batchIdx-1, prevEnd)
 }
 
 // directTransfers sends one tx per wallet serially.
@@ -130,14 +282,16 @@ func directTransfers(
 	nativeValue *big.Int,
 	txType string,
 ) error {
-	nonce, err := client.PendingNonceAt(ctx, masterAddr)
-	if err != nil {
-		return fmt.Errorf("funding: get nonce: %w", err)
-	}
-
 	signer := types.LatestSignerForChainID(chainID)
 
 	for i, w := range pool {
+		// Re-fetch nonce from the node before each tx to stay robust against
+		// drift from prior runs or interleaved sends by other processes.
+		nonce, err := client.PendingNonceAt(ctx, masterAddr)
+		if err != nil {
+			return fmt.Errorf("funding: get nonce for wallet %d: %w", i, err)
+		}
+
 		to := w.Address()
 		gasLimit, err := client.EstimateGas(ctx, ethereum.CallMsg{
 			From:  masterAddr,
@@ -160,7 +314,7 @@ func directTransfers(
 		}
 
 		if err := client.SendTransaction(ctx, signed); err != nil {
-			return fmt.Errorf("funding: send tx for wallet %d: %w", i, err)
+			return fmt.Errorf("funding: send tx for wallet %d (nonce %d): %w", i, nonce, err)
 		}
 
 		receipt, err := waitForReceipt(ctx, client, signed.Hash(), receiptPollInterval, receiptTimeout)
@@ -170,8 +324,6 @@ func directTransfers(
 		if receipt.Status != 1 {
 			return fmt.Errorf("funding: tx for wallet %d failed (status=%d)", i, receipt.Status)
 		}
-
-		nonce++
 	}
 
 	return verifyBalances(ctx, client, pool, nativeValue)

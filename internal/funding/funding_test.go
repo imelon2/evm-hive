@@ -40,6 +40,7 @@ type fakeClient struct {
 	OnEstimateGas        func(call ethereum.CallMsg) (uint64, error)
 	OnBalanceAt          func(account common.Address) (*big.Int, error)
 	OnTransactionReceipt func(txHash common.Hash) (*types.Receipt, error)
+	OnPendingNonceAt     func(account common.Address) (uint64, error)
 
 	// Fields returned by default helpers.
 	chainID     *big.Int
@@ -57,7 +58,10 @@ func (f *fakeClient) ChainID(_ context.Context) (*big.Int, error) {
 	return f.chainID, nil
 }
 
-func (f *fakeClient) PendingNonceAt(_ context.Context, _ common.Address) (uint64, error) {
+func (f *fakeClient) PendingNonceAt(_ context.Context, account common.Address) (uint64, error) {
+	if f.OnPendingNonceAt != nil {
+		return f.OnPendingNonceAt(account)
+	}
 	return 0, nil
 }
 
@@ -130,12 +134,13 @@ func makePool(t *testing.T, n int) []*wallet.Wallet {
 }
 
 // baseCfg returns a FundingConfig suitable for tests (multicall path).
-func baseCfg(threshold int) config.FundingConfig {
+// The threshold parameter is kept for API compatibility but is no longer stored
+// in FundingConfig; Fund uses a hardcoded default of 10.
+func baseCfg(_ int) config.FundingConfig {
 	return config.FundingConfig{
-		NativeValue:        "1000000000000000000", // 1 ETH in wei
-		MulticallAddress:   multicall3.Address.Hex(),
-		MaxGasPerBatch:     8_000_000,
-		MulticallThreshold: threshold,
+		NativeValue:      "1000000000000000000", // 1 ETH in wei
+		MulticallAddress: multicall3.Address.Hex(),
+		MaxGasPerBatch:   8_000_000,
 	}
 }
 
@@ -240,10 +245,9 @@ func TestGasFitCapsBatchSize(t *testing.T) {
 	pool := makePool(t, poolSize)
 	pk := makeMasterKey(t)
 	cfg := config.FundingConfig{
-		NativeValue:        "1000000000000000000",
-		MulticallAddress:   multicall3.Address.Hex(),
-		MaxGasPerBatch:     maxGas,
-		MulticallThreshold: 0,
+		NativeValue:      "1000000000000000000",
+		MulticallAddress: multicall3.Address.Hex(),
+		MaxGasPerBatch:   maxGas,
 	}
 
 	err := Fund(context.Background(), fc, cfg, pk, pool, "legacy")
@@ -288,10 +292,9 @@ func TestDirectTransferPath(t *testing.T) {
 	pool := makePool(t, 5)
 	pk := makeMasterKey(t)
 	cfg := config.FundingConfig{
-		NativeValue:        "1000000000000000000",
-		MulticallAddress:   multicall3.Address.Hex(),
-		MaxGasPerBatch:     8_000_000,
-		MulticallThreshold: 10,
+		NativeValue:      "1000000000000000000",
+		MulticallAddress: multicall3.Address.Hex(),
+		MaxGasPerBatch:   8_000_000,
 	}
 
 	err := Fund(context.Background(), fc, cfg, pk, pool, "legacy")
@@ -344,10 +347,9 @@ func TestPostFundingBalanceShortfall(t *testing.T) {
 
 	pk := makeMasterKey(t)
 	cfg := config.FundingConfig{
-		NativeValue:        "1000000000000000000",
-		MulticallAddress:   multicall3.Address.Hex(),
-		MaxGasPerBatch:     8_000_000,
-		MulticallThreshold: 10, // pool=3 < 10 → direct path
+		NativeValue:      "1000000000000000000",
+		MulticallAddress: multicall3.Address.Hex(),
+		MaxGasPerBatch:   8_000_000,
 	}
 
 	err := Fund(context.Background(), fc, cfg, pk, pool, "legacy")
@@ -379,14 +381,13 @@ func TestMulticallReceiptStatusZero(t *testing.T) {
 		return &types.Receipt{Status: 1, TxHash: txHash}, nil
 	}
 
-	// pool size 20 > MulticallThreshold=5, so multicall path is used.
+	// pool size 20 > default threshold (10), so multicall path is used.
 	pool := makePool(t, 20)
 	pk := makeMasterKey(t)
 	cfg := config.FundingConfig{
-		NativeValue:        "1000000000000000000",
-		MulticallAddress:   multicall3.Address.Hex(),
-		MaxGasPerBatch:     8_000_000,
-		MulticallThreshold: 5, // pool=20 > 5 → multicall path
+		NativeValue:      "1000000000000000000",
+		MulticallAddress: multicall3.Address.Hex(),
+		MaxGasPerBatch:   8_000_000,
 	}
 
 	err := Fund(context.Background(), fc, cfg, pk, pool, "legacy")
@@ -446,5 +447,238 @@ func TestWaitForReceiptTimeout(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "timeout") {
 		t.Errorf("error should mention timeout, got: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// FundSponsor tests
+// ---------------------------------------------------------------------------
+
+// sponsorCfg returns a FundingConfig for FundSponsor tests.
+func sponsorCfg() config.FundingConfig {
+	return config.FundingConfig{
+		NativeValue:      "1000000000000000000", // 1 ETH
+		MulticallAddress: multicall3.Address.Hex(),
+		MaxGasPerBatch:   8_000_000,
+	}
+}
+
+// countMulticallTxs counts sent transactions whose calldata starts with the
+// multicall3 aggregate3Value selector.
+func countMulticallTxs(sent []sentTx) int {
+	sel := multicall3.Selector()
+	count := 0
+	for _, s := range sent {
+		d := s.tx.Data()
+		if len(d) >= 4 && d[0] == sel[0] && d[1] == sel[1] && d[2] == sel[2] && d[3] == sel[3] {
+			count++
+		}
+	}
+	return count
+}
+
+// bigEnoughBalance returns a BalanceAt hook that always returns a very large
+// balance so pre-check passes.
+func bigEnoughBalance() func(common.Address) (*big.Int, error) {
+	huge := new(big.Int).Exp(big.NewInt(10), big.NewInt(30), nil) // 10^30 wei
+	return func(_ common.Address) (*big.Int, error) {
+		return new(big.Int).Set(huge), nil
+	}
+}
+
+// TestFundSponsor_AlwaysMulticall_10wallets verifies that FundSponsor always
+// uses Multicall3 (never direct transfers) even for small pools.
+func TestFundSponsor_AlwaysMulticall_10wallets(t *testing.T) {
+	nativeValue := new(big.Int)
+	nativeValue.SetString("1000000000000000000", 10)
+
+	fc := newFakeClient(nativeValue)
+	fc.OnBalanceAt = bigEnoughBalance()
+
+	pool := makePool(t, 10)
+	pk := makeMasterKey(t)
+
+	if err := FundSponsor(context.Background(), fc, sponsorCfg(), pk, pool, "legacy"); err != nil {
+		t.Fatalf("FundSponsor: %v", err)
+	}
+
+	// Expect exactly 1 multicall tx (10 wallets fit in 1 batch of 250).
+	if got := countMulticallTxs(fc.sent); got != 1 {
+		t.Errorf("expected 1 multicall tx, got %d", got)
+	}
+	// Total sent must also be 1 — no direct transfers.
+	if len(fc.sent) != 1 {
+		t.Errorf("expected exactly 1 SendTransaction call, got %d", len(fc.sent))
+	}
+	// First 4 bytes must be the aggregate3Value selector.
+	sel := multicall3.Selector()
+	d := fc.sent[0].tx.Data()
+	if len(d) < 4 {
+		t.Fatalf("calldata too short: %d bytes", len(d))
+	}
+	for i := 0; i < 4; i++ {
+		if d[i] != sel[i] {
+			t.Errorf("calldata byte %d: got %02x, want %02x", i, d[i], sel[i])
+		}
+	}
+}
+
+// TestFundSponsor_Batches_300wallets verifies 300 wallets produce exactly 2
+// batches of sizes 250 and 50.
+func TestFundSponsor_Batches_300wallets(t *testing.T) {
+	nativeValue := new(big.Int)
+	nativeValue.SetString("1000000000000000000", 10)
+
+	fc := newFakeClient(nativeValue)
+	fc.OnBalanceAt = bigEnoughBalance()
+
+	pool := makePool(t, 300)
+	pk := makeMasterKey(t)
+
+	if err := FundSponsor(context.Background(), fc, sponsorCfg(), pk, pool, "legacy"); err != nil {
+		t.Fatalf("FundSponsor: %v", err)
+	}
+
+	if got := countMulticallTxs(fc.sent); got != 2 {
+		t.Errorf("expected 2 batches, got %d", got)
+	}
+}
+
+// TestFundSponsor_Batches_501wallets verifies 501 wallets produce 3 batches
+// (250 + 250 + 1).
+func TestFundSponsor_Batches_501wallets(t *testing.T) {
+	nativeValue := new(big.Int)
+	nativeValue.SetString("1000000000000000000", 10)
+
+	fc := newFakeClient(nativeValue)
+	fc.OnBalanceAt = bigEnoughBalance()
+
+	pool := makePool(t, 501)
+	pk := makeMasterKey(t)
+
+	if err := FundSponsor(context.Background(), fc, sponsorCfg(), pk, pool, "legacy"); err != nil {
+		t.Fatalf("FundSponsor: %v", err)
+	}
+
+	if got := countMulticallTxs(fc.sent); got != 3 {
+		t.Errorf("expected 3 batches, got %d", got)
+	}
+}
+
+// TestFundSponsor_Batches_1wallet verifies a single-wallet pool produces
+// exactly 1 batch.
+func TestFundSponsor_Batches_1wallet(t *testing.T) {
+	nativeValue := new(big.Int)
+	nativeValue.SetString("1000000000000000000", 10)
+
+	fc := newFakeClient(nativeValue)
+	fc.OnBalanceAt = bigEnoughBalance()
+
+	pool := makePool(t, 1)
+	pk := makeMasterKey(t)
+
+	if err := FundSponsor(context.Background(), fc, sponsorCfg(), pk, pool, "legacy"); err != nil {
+		t.Fatalf("FundSponsor: %v", err)
+	}
+
+	if got := countMulticallTxs(fc.sent); got != 1 {
+		t.Errorf("expected 1 batch for 1 wallet, got %d", got)
+	}
+}
+
+// TestFundSponsor_MasterBalanceInsufficient verifies that a master balance
+// below the required amount fails fast before any SendTransaction call.
+func TestFundSponsor_MasterBalanceInsufficient(t *testing.T) {
+	nativeValue := new(big.Int)
+	nativeValue.SetString("1000000000000000000", 10) // 1 ETH per wallet
+
+	pool := makePool(t, 5)
+
+	fc := newFakeClient(nativeValue)
+	// Return nativeValue*N - 1 (just barely insufficient for value alone, ignoring gas).
+	fc.OnBalanceAt = func(_ common.Address) (*big.Int, error) {
+		total := new(big.Int).Mul(nativeValue, big.NewInt(int64(len(pool))))
+		return new(big.Int).Sub(total, big.NewInt(1)), nil
+	}
+
+	pk := makeMasterKey(t)
+	err := FundSponsor(context.Background(), fc, sponsorCfg(), pk, pool, "legacy")
+	if err == nil {
+		t.Fatal("expected error for insufficient master balance, got nil")
+	}
+	if !strings.Contains(err.Error(), "insufficient master balance") {
+		t.Errorf("error should mention 'insufficient master balance': %v", err)
+	}
+	// No SendTransaction should have been called.
+	if len(fc.sent) != 0 {
+		t.Errorf("expected 0 SendTransaction calls, got %d", len(fc.sent))
+	}
+}
+
+// TestFundSponsor_PartialFailureIncludesWarning verifies that when batch 0
+// succeeds but batch 1 fails, the error contains the double-fund WARNING and
+// the correct wallet range.
+func TestFundSponsor_PartialFailureIncludesWarning(t *testing.T) {
+	nativeValue := new(big.Int)
+	nativeValue.SetString("1000000000000000000", 10)
+
+	fc := newFakeClient(nativeValue)
+	fc.OnBalanceAt = bigEnoughBalance()
+
+	// Use a counter to track which receipt we're returning.
+	// OnSendTransaction increments before receipt is fetched, so:
+	//   send #1 -> receiptCalls=1 -> return Status=1
+	//   send #2 -> receiptCalls=2 -> return Status=0
+	var receiptCallCount int32
+	fc.OnTransactionReceipt = func(txHash common.Hash) (*types.Receipt, error) {
+		n := atomic.AddInt32(&receiptCallCount, 1)
+		if n == 1 {
+			return &types.Receipt{Status: 1, TxHash: txHash}, nil
+		}
+		return &types.Receipt{Status: 0, TxHash: txHash}, nil
+	}
+
+	pool := makePool(t, 300) // 2 batches: 250 + 50
+	pk := makeMasterKey(t)
+
+	err := FundSponsor(context.Background(), fc, sponsorCfg(), pk, pool, "legacy")
+	if err == nil {
+		t.Fatal("expected error for batch 1 failure, got nil")
+	}
+	if !strings.Contains(err.Error(), "WARNING") {
+		t.Errorf("error should contain WARNING: %v", err)
+	}
+	if !strings.Contains(err.Error(), "batches 0..0 already succeeded") {
+		t.Errorf("error should mention 'batches 0..0 already succeeded': %v", err)
+	}
+	if !strings.Contains(err.Error(), "wallets [0..249]") {
+		t.Errorf("error should mention 'wallets [0..249]': %v", err)
+	}
+}
+
+// TestFundSponsor_NonceRefetchPerBatch verifies that PendingNonceAt is called
+// once per batch (not once total).
+func TestFundSponsor_NonceRefetchPerBatch(t *testing.T) {
+	nativeValue := new(big.Int)
+	nativeValue.SetString("1000000000000000000", 10)
+
+	fc := newFakeClient(nativeValue)
+	fc.OnBalanceAt = bigEnoughBalance()
+
+	var nonceCallCount int32
+	fc.OnPendingNonceAt = func(_ common.Address) (uint64, error) {
+		n := atomic.AddInt32(&nonceCallCount, 1)
+		return uint64(n - 1), nil
+	}
+
+	pool := makePool(t, 300) // 2 batches
+	pk := makeMasterKey(t)
+
+	if err := FundSponsor(context.Background(), fc, sponsorCfg(), pk, pool, "legacy"); err != nil {
+		t.Fatalf("FundSponsor: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&nonceCallCount); got != 2 {
+		t.Errorf("expected PendingNonceAt called 2 times (once per batch), got %d", got)
 	}
 }

@@ -33,7 +33,7 @@ import (
 type Wallet struct {
 	address    common.Address
 	privateKey *ecdsa.PrivateKey
-	nonce      NonceTracker
+	nonce      *NonceTracker
 }
 
 // Address returns the Ethereum address of the wallet.
@@ -46,9 +46,10 @@ func (w *Wallet) PrivateKey() *ecdsa.PrivateKey {
 	return w.privateKey
 }
 
-// NonceTracker returns the nonce tracker associated with this wallet.
+// NonceTracker returns the nonce tracker associated with this wallet, or nil
+// if the wallet was created without one (e.g. via NewFromAddress).
 func (w *Wallet) NonceTracker() *NonceTracker {
-	return &w.nonce
+	return w.nonce
 }
 
 // NonceTracker is a monotonically incrementing nonce counter.
@@ -56,6 +57,9 @@ func (w *Wallet) NonceTracker() *NonceTracker {
 type NonceTracker struct {
 	mu      sync.Mutex
 	current uint64
+	// initVal is the value stored by the most recent Init call.
+	// Rollback will not decrement below this floor.
+	initVal uint64
 	// seeded tracks whether Init has been called at least once.
 	seeded atomic.Bool
 }
@@ -71,6 +75,7 @@ func (n *NonceTracker) Init(ctx context.Context, client interface {
 	}
 	n.mu.Lock()
 	n.current = nonce
+	n.initVal = nonce
 	n.mu.Unlock()
 	n.seeded.Store(true)
 	return nil
@@ -92,6 +97,18 @@ func (n *NonceTracker) Current() uint64 {
 	return n.current
 }
 
+// Rollback decrements the tracker so the most-recent Next() value is reusable.
+// Intended for send-failure paths where the nonce was advanced but no tx
+// actually reached the mempool. Safe under mutex; no-op if tracker was never
+// advanced past init.
+func (n *NonceTracker) Rollback() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.current > n.initVal {
+		n.current--
+	}
+}
+
 // NewFromPrivateKey creates a Wallet directly from a raw ECDSA private key.
 // This is primarily useful in tests that need a wallet without BIP-32
 // derivation overhead.
@@ -99,6 +116,7 @@ func NewFromPrivateKey(priv *ecdsa.PrivateKey) *Wallet {
 	return &Wallet{
 		address:    crypto.PubkeyToAddress(priv.PublicKey),
 		privateKey: priv,
+		nonce:      &NonceTracker{},
 	}
 }
 
@@ -138,6 +156,7 @@ func Generate(seed string, n int) ([]*Wallet, error) {
 		wallets[i] = &Wallet{
 			address:    account.Address,
 			privateKey: pk,
+			nonce:      &NonceTracker{},
 		}
 	}
 	return wallets, nil

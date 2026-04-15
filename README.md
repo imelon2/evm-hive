@@ -129,8 +129,10 @@ A list of read-RPC polling tasks. Each task fires on its own goroutine using a d
 
 | Env var | Overrides | Description |
 |---|---|---|
-| `EVM_HIVE_MASTER_KEY` | `funding.masterKeyEnvVar` target | Master private key (0x-hex). Resolved at runtime; never read from YAML. |
+| `EVM_HIVE_MASTER_KEY` | `funding.masterKeyEnvVar` target | Master private key (0x-hex). **Takes precedence** over the inline `funding.masterKey` YAML field when set and non-empty. |
 | `EVM_HIVE_SEED` | `walletPool.seed` | Wallet-pool mnemonic or raw seed. Wins over any YAML value if set. |
+
+**Master key precedence:** env var (`EVM_HIVE_MASTER_KEY` or custom `funding.masterKeyEnvVar`) → inline `funding.masterKey` in YAML → error. The env-var always wins if set, keeping production-leaning ops safe.
 
 ## Wallet derivation
 

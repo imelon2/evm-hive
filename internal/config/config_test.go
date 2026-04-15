@@ -18,22 +18,16 @@ func writeYAML(t *testing.T, content string) string {
 	return path
 }
 
-// minimalValidYAML returns a minimal valid YAML config string with optional overrides.
+// minimalBase is a minimal valid YAML for the full LoadFromFile validator.
+// NOTE: LoadFromFile now only validates transport/rpc/funding/readRpc/walletPool.
+// The old txMode/rateMode top-level fields are gone.
 const minimalBase = `
 rpc:
   url: "http://localhost:8545"
 walletPool:
   size: 10
-funding:
+sponsor:
   nativeValue: "1000000000000000000"
-txMode:
-  kind: eth_transfer
-  params:
-    to: "0xDead000000000000000000000000000000000000"
-    value: "1000000000000000000"
-rateMode:
-  kind: count
-  count: 100
 `
 
 func TestDefaultsApplied(t *testing.T) {
@@ -53,7 +47,6 @@ func TestDefaultsApplied(t *testing.T) {
 		{"transport.inflightPerWallet", cfg.Transport.InflightPerWallet, 1},
 		{"transport.readMaxIdleConnsPerHost", cfg.Transport.ReadMaxIdleConnsPerHost, 32},
 		{"transport.senderMaxIdleConnsPerHost", cfg.Transport.SenderMaxIdleConnsPerHost, 256},
-		{"walletPool.multicallThreshold", cfg.WalletPool.MulticallThreshold, 10},
 		{"tui.refreshMs", cfg.TUI.RefreshMs, 500},
 		{"runtime.gracefulDrainSeconds", cfg.Runtime.GracefulDrainSeconds, 5},
 	}
@@ -70,18 +63,6 @@ func TestDefaultsApplied(t *testing.T) {
 	}
 	if cfg.Funding.MaxGasPerBatch != 8_000_000 {
 		t.Errorf("funding.maxGasPerBatch: got %d, want 8000000", cfg.Funding.MaxGasPerBatch)
-	}
-}
-
-func TestRejectUnknownKind(t *testing.T) {
-	yaml := strings.ReplaceAll(minimalBase, "kind: eth_transfer", "kind: foo")
-	path := writeYAML(t, yaml)
-	_, err := LoadFromFile(path)
-	if err == nil {
-		t.Fatal("expected error for unknown txMode.kind, got nil")
-	}
-	if !strings.Contains(err.Error(), "txMode.kind") {
-		t.Errorf("error should mention txMode.kind: %v", err)
 	}
 }
 
@@ -111,42 +92,6 @@ func TestRejectSizeOutOfRange(t *testing.T) {
 	}
 }
 
-func TestRejectPrebuildWithoutCount(t *testing.T) {
-	yaml := minimalBase + `  prebuild: true
-` + `
-rateMode:
-  kind: duration
-  durationMs: 5000
-`
-	// Build a fresh config with prebuild=true and rateMode.kind=duration
-	full := `
-rpc:
-  url: "http://localhost:8545"
-walletPool:
-  size: 10
-funding:
-  nativeValue: "1000000000000000000"
-txMode:
-  kind: eth_transfer
-  prebuild: true
-  params:
-    to: "0xDead000000000000000000000000000000000000"
-    value: "1000000000000000000"
-rateMode:
-  kind: duration
-  durationMs: 5000
-`
-	_ = yaml
-	path := writeYAML(t, full)
-	_, err := LoadFromFile(path)
-	if err == nil {
-		t.Fatal("expected error for prebuild=true with rateMode.kind=duration, got nil")
-	}
-	if !strings.Contains(err.Error(), "prebuild") {
-		t.Errorf("error should mention prebuild: %v", err)
-	}
-}
-
 func TestMaxGasPerBatchMustBeAboveBaseTxCost(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -159,26 +104,15 @@ func TestMaxGasPerBatchMustBeAboveBaseTxCost(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			y := minimalBase + "funding:\n  nativeValue: \"1000\"\n  maxGasPerBatch: " + tc.maxGas + "\n"
-			// Override the whole funding block properly
 			base := `
 rpc:
   url: "http://localhost:8545"
 walletPool:
   size: 10
-funding:
+sponsor:
   nativeValue: "1000000000000000000"
   maxGasPerBatch: ` + tc.maxGas + `
-txMode:
-  kind: eth_transfer
-  params:
-    to: "0xDead000000000000000000000000000000000000"
-    value: "1000000000000000000"
-rateMode:
-  kind: count
-  count: 100
 `
-			_ = y
 			path := writeYAML(t, base)
 			_, err := LoadFromFile(path)
 			if tc.wantErr && err == nil {
@@ -192,30 +126,15 @@ rateMode:
 }
 
 func TestEnvOverrideSeed(t *testing.T) {
-	y := minimalBase + `
-walletPool:
-  size: 10
-  seed: "original seed phrase here"
-`
-	// Use a fresh complete yaml with seed set
 	full := `
 rpc:
   url: "http://localhost:8545"
 walletPool:
   size: 10
   seed: "original seed"
-funding:
+sponsor:
   nativeValue: "1000000000000000000"
-txMode:
-  kind: eth_transfer
-  params:
-    to: "0xDead000000000000000000000000000000000000"
-    value: "1000000000000000000"
-rateMode:
-  kind: count
-  count: 100
 `
-	_ = y
 	t.Setenv("EVM_HIVE_SEED", "env override seed")
 	path := writeYAML(t, full)
 	cfg, err := LoadFromFile(path)
@@ -234,22 +153,45 @@ func TestMasterKeyRead(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	t.Run("env set returns value", func(t *testing.T) {
+	t.Run("env set wins over yaml", func(t *testing.T) {
+		cfg2 := *cfg
+		cfg2.Funding.MasterKey = "yaml-key-value"
 		t.Setenv("EVM_HIVE_MASTER_KEY", "0xdeadbeef")
-		key, err := cfg.MasterKey()
+		key, err := cfg2.MasterKey()
 		if err != nil {
 			t.Errorf("unexpected error: %v", err)
 		}
 		if key != "0xdeadbeef" {
-			t.Errorf("got %q, want %q", key, "0xdeadbeef")
+			t.Errorf("got %q, want env value %q", key, "0xdeadbeef")
 		}
 	})
 
-	t.Run("env unset returns error", func(t *testing.T) {
+	t.Run("env unset yaml set returns yaml value", func(t *testing.T) {
+		cfg2 := *cfg
+		cfg2.Funding.MasterKey = "yaml-key-value"
 		os.Unsetenv("EVM_HIVE_MASTER_KEY")
-		_, err := cfg.MasterKey()
+		key, err := cfg2.MasterKey()
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+		if key != "yaml-key-value" {
+			t.Errorf("got %q, want %q", key, "yaml-key-value")
+		}
+	})
+
+	t.Run("both empty returns error naming both", func(t *testing.T) {
+		cfg2 := *cfg
+		cfg2.Funding.MasterKey = ""
+		os.Unsetenv("EVM_HIVE_MASTER_KEY")
+		_, err := cfg2.MasterKey()
 		if err == nil {
-			t.Error("expected error when env var not set, got nil")
+			t.Error("expected error when both env var and yaml key are empty, got nil")
+		}
+		if !strings.Contains(err.Error(), "EVM_HIVE_MASTER_KEY") {
+			t.Errorf("error should name the env var: %v", err)
+		}
+		if !strings.Contains(err.Error(), "funding.masterKey") {
+			t.Errorf("error should name funding.masterKey: %v", err)
 		}
 	})
 
@@ -267,160 +209,15 @@ func TestMasterKeyRead(t *testing.T) {
 	})
 }
 
-func TestRateModeCoherence(t *testing.T) {
-	tests := []struct {
-		name     string
-		yaml     string
-		wantErr  bool
-		errField string
-	}{
-		{
-			name: "count kind with count=0 -> error",
-			yaml: `
-rpc:
-  url: "http://localhost:8545"
-walletPool:
-  size: 10
-funding:
-  nativeValue: "1000000000000000000"
-txMode:
-  kind: eth_transfer
-  params:
-    to: "0xDead000000000000000000000000000000000000"
-    value: "1000000000000000000"
-rateMode:
-  kind: count
-  count: 0
-`,
-			wantErr:  true,
-			errField: "rateMode.count",
-		},
-		{
-			name: "hybrid with durationMs=0 -> error",
-			yaml: `
-rpc:
-  url: "http://localhost:8545"
-walletPool:
-  size: 10
-funding:
-  nativeValue: "1000000000000000000"
-txMode:
-  kind: eth_transfer
-  params:
-    to: "0xDead000000000000000000000000000000000000"
-    value: "1000000000000000000"
-rateMode:
-  kind: hybrid
-  targetRps: 100
-  durationMs: 0
-`,
-			wantErr:  true,
-			errField: "rateMode.durationMs",
-		},
-		{
-			name: "duration kind with durationMs>0 -> ok",
-			yaml: `
-rpc:
-  url: "http://localhost:8545"
-walletPool:
-  size: 10
-funding:
-  nativeValue: "1000000000000000000"
-txMode:
-  kind: eth_transfer
-  params:
-    to: "0xDead000000000000000000000000000000000000"
-    value: "1000000000000000000"
-rateMode:
-  kind: duration
-  durationMs: 5000
-`,
-			wantErr: false,
-		},
-		{
-			name: "targetRps kind with targetRps>0 -> ok",
-			yaml: `
-rpc:
-  url: "http://localhost:8545"
-walletPool:
-  size: 10
-funding:
-  nativeValue: "1000000000000000000"
-txMode:
-  kind: eth_transfer
-  params:
-    to: "0xDead000000000000000000000000000000000000"
-    value: "1000000000000000000"
-rateMode:
-  kind: targetRps
-  targetRps: 50
-`,
-			wantErr: false,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			path := writeYAML(t, tc.yaml)
-			_, err := LoadFromFile(path)
-			if tc.wantErr && err == nil {
-				t.Errorf("expected error, got nil")
-			}
-			if !tc.wantErr && err != nil {
-				t.Errorf("unexpected error: %v", err)
-			}
-			if tc.wantErr && err != nil && tc.errField != "" {
-				if !strings.Contains(err.Error(), tc.errField) {
-					t.Errorf("error should mention %q: %v", tc.errField, err)
-				}
-			}
-		})
-	}
-}
-
-func TestTxModeParamsMissing(t *testing.T) {
-	// eth_transfer missing "to"
-	y := `
-rpc:
-  url: "http://localhost:8545"
-walletPool:
-  size: 10
-funding:
-  nativeValue: "1000000000000000000"
-txMode:
-  kind: eth_transfer
-  params:
-    value: "1000000000000000000"
-rateMode:
-  kind: count
-  count: 100
-`
-	path := writeYAML(t, y)
-	_, err := LoadFromFile(path)
-	if err == nil {
-		t.Fatal("expected error for missing 'to' param, got nil")
-	}
-	if !strings.Contains(err.Error(), "txMode.params.to") {
-		t.Errorf("error should mention txMode.params.to: %v", err)
-	}
-}
-
 func TestRejectsNonHTTPScheme(t *testing.T) {
-	baseYAML := func(url string) string {
+	baseYAML := func(u string) string {
 		return `
 walletPool:
   size: 10
-funding:
+sponsor:
   nativeValue: "1000000000000000000"
-txMode:
-  kind: eth_transfer
-  params:
-    to: "0xDead000000000000000000000000000000000000"
-    value: "1000000000000000000"
-rateMode:
-  kind: count
-  count: 100
 rpc:
-  url: "` + url + `"
+  url: "` + u + `"
 `
 	}
 
@@ -458,5 +255,327 @@ rpc:
 				}
 			}
 		})
+	}
+}
+
+// ─── Sponsor tests ────────────────────────────────────────────────────────────
+
+// minimalSponsorYAML is the minimal YAML that LoadSponsorFromFile should accept.
+const minimalSponsorYAML = `
+rpc:
+  url: "http://127.0.0.1:8545"
+transport:
+  sendTimeoutMs: 10000
+sponsor:
+  masterKey: "0x2a80cfc562233ec8b78f923f592f6fbaae78c3f3484896227bca901f09af5ad7"
+  nativeValue: "10000000000000000"
+  multicallAddress: "0xcA11bde05977b3631167028862bE2a173976CA11"
+  maxGasPerBatch: 8000000
+`
+
+func TestValidateSponsor_AllowsMinimalYAML(t *testing.T) {
+	path := writeYAML(t, minimalSponsorYAML)
+	cfg, err := LoadSponsorFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadSponsorFromFile: unexpected error: %v", err)
+	}
+	if cfg.Funding.NativeValue != "10000000000000000" {
+		t.Errorf("sponsor.nativeValue: got %q, want %q", cfg.Funding.NativeValue, "10000000000000000")
+	}
+}
+
+func TestValidateSponsor_RejectsBadRPCScheme(t *testing.T) {
+	y := strings.ReplaceAll(minimalSponsorYAML, `"http://127.0.0.1:8545"`, `"file:///x"`)
+	path := writeYAML(t, y)
+	_, err := LoadSponsorFromFile(path)
+	if err == nil {
+		t.Fatal("expected error for file:// scheme, got nil")
+	}
+	if !strings.Contains(err.Error(), "rpc.url") {
+		t.Errorf("error should mention rpc.url: %v", err)
+	}
+}
+
+func TestLoadFromFile_StillRequiresStressFields(t *testing.T) {
+	// A sponsor-only YAML must be rejected by the full LoadFromFile validator
+	// because it lacks walletPool.size (defaults to 0 which is out of range).
+	path := writeYAML(t, minimalSponsorYAML)
+	_, err := LoadFromFile(path)
+	if err == nil {
+		t.Fatal("expected LoadFromFile to reject a sponsor-only YAML, got nil")
+	}
+}
+
+// ─── Single tests ─────────────────────────────────────────────────────────────
+
+const minimalSingleYAML = `
+rpc:
+  url: "http://127.0.0.1:8545"
+transport:
+  sendTimeoutMs: 10000
+  senderMaxIdleConnsPerHost: 256
+txModes:
+  single:
+    kind: eth_transfer
+    masterKey: "0x2a80cfc562233ec8b78f923f592f6fbaae78c3f3484896227bca901f09af5ad7"
+    params:
+      to: "0x4337E2176caca2eead8Da81046eB7be30B12BA3a"
+      nativeValue: "10000000000000000"
+    rateMode:
+      kind: count
+      count: 10
+`
+
+func TestLoadSingle_Minimal(t *testing.T) {
+	path := writeYAML(t, minimalSingleYAML)
+	cfg, err := LoadSingleFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadSingleFromFile: unexpected error: %v", err)
+	}
+	if cfg.TxModes.Single == nil {
+		t.Fatal("txModes.single is nil after load")
+	}
+	if cfg.TxModes.Single.Kind != "eth_transfer" {
+		t.Errorf("kind: got %q, want %q", cfg.TxModes.Single.Kind, "eth_transfer")
+	}
+	if cfg.TxModes.Single.RateMode.Count != 10 {
+		t.Errorf("rateMode.count: got %d, want 10", cfg.TxModes.Single.RateMode.Count)
+	}
+}
+
+func TestValidateSingle_RejectsMissingSingle(t *testing.T) {
+	y := `
+rpc:
+  url: "http://127.0.0.1:8545"
+transport:
+  sendTimeoutMs: 10000
+  senderMaxIdleConnsPerHost: 256
+`
+	path := writeYAML(t, y)
+	_, err := LoadSingleFromFile(path)
+	if err == nil {
+		t.Fatal("expected error for missing txModes.single, got nil")
+	}
+	if !strings.Contains(err.Error(), "txModes.single is required") {
+		t.Errorf("error should mention txModes.single is required: %v", err)
+	}
+}
+
+func TestValidateSingle_RejectsUnknownKind(t *testing.T) {
+	y := strings.ReplaceAll(minimalSingleYAML, "kind: eth_transfer", "kind: foo")
+	path := writeYAML(t, y)
+	_, err := LoadSingleFromFile(path)
+	if err == nil {
+		t.Fatal("expected error for unknown kind, got nil")
+	}
+	if !strings.Contains(err.Error(), "txModes.single.kind") {
+		t.Errorf("error should mention txModes.single.kind: %v", err)
+	}
+}
+
+func TestValidateSingle_AcceptsNativeValueAlias(t *testing.T) {
+	// nativeValue is the user-facing alias; should load clean
+	path := writeYAML(t, minimalSingleYAML)
+	_, err := LoadSingleFromFile(path)
+	if err != nil {
+		t.Fatalf("expected no error for nativeValue alias, got: %v", err)
+	}
+}
+
+func TestValidateSingle_AcceptsValueKey(t *testing.T) {
+	// params.value is also accepted (back-compat with builder's native key)
+	y := strings.ReplaceAll(minimalSingleYAML, "nativeValue: \"10000000000000000\"", "value: \"10000000000000000\"")
+	path := writeYAML(t, y)
+	_, err := LoadSingleFromFile(path)
+	if err != nil {
+		t.Fatalf("expected no error for value key, got: %v", err)
+	}
+}
+
+func TestValidateSingle_WaitForReceiptRoundtrip(t *testing.T) {
+	// waitForReceipt: true should round-trip through YAML.
+	y := strings.ReplaceAll(minimalSingleYAML, "rateMode:", "waitForReceipt: true\n    rateMode:")
+	path := writeYAML(t, y)
+	cfg, err := LoadSingleFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadSingleFromFile: %v", err)
+	}
+	if !cfg.TxModes.Single.WaitForReceipt {
+		t.Errorf("WaitForReceipt = false, want true")
+	}
+
+	// Omission defaults to false.
+	path2 := writeYAML(t, minimalSingleYAML)
+	cfg2, err := LoadSingleFromFile(path2)
+	if err != nil {
+		t.Fatalf("LoadSingleFromFile (no waitForReceipt): %v", err)
+	}
+	if cfg2.TxModes.Single.WaitForReceipt {
+		t.Errorf("WaitForReceipt = true when omitted, want false")
+	}
+}
+
+func TestApplyDefaults_ProgressRefresh(t *testing.T) {
+	path := writeYAML(t, minimalBase)
+	cfg, err := LoadFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadFromFile: %v", err)
+	}
+	if cfg.Transport.ProgressRefreshMs != 100 {
+		t.Errorf("ProgressRefreshMs = %d, want 100", cfg.Transport.ProgressRefreshMs)
+	}
+}
+
+func TestValidateSingle_ProgressRefreshMustBePositive(t *testing.T) {
+	// Load a valid config then manually zero out ProgressRefreshMs to bypass
+	// applyDefaults, simulating a negative value that would not be defaulted.
+	path := writeYAML(t, minimalSingleYAML)
+	cfg, err := LoadSingleFromFile(path)
+	if err != nil {
+		t.Fatalf("setup: LoadSingleFromFile: %v", err)
+	}
+	// Force to 0 after defaulting to verify ValidateSingle catches it.
+	cfg.Transport.ProgressRefreshMs = 0
+	err = cfg.ValidateSingle()
+	if err == nil {
+		t.Fatal("expected error when progressRefreshMs=0, got nil")
+	}
+	if !strings.Contains(err.Error(), "progressRefreshMs") {
+		t.Errorf("error should mention progressRefreshMs: %v", err)
+	}
+}
+
+func TestApplyDefaults_ReceiptFields(t *testing.T) {
+	path := writeYAML(t, minimalBase)
+	cfg, err := LoadFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadFromFile: %v", err)
+	}
+	if cfg.Transport.ReceiptTimeoutMs != 30000 {
+		t.Errorf("ReceiptTimeoutMs = %d, want 30000", cfg.Transport.ReceiptTimeoutMs)
+	}
+	if cfg.Transport.ReceiptPollMs != 500 {
+		t.Errorf("ReceiptPollMs = %d, want 500", cfg.Transport.ReceiptPollMs)
+	}
+}
+
+func TestValidate_ReceiptPollGreaterThanTimeout(t *testing.T) {
+	y := minimalBase + `
+transport:
+  receiptPollMs: 1000
+  receiptTimeoutMs: 500
+`
+	path := writeYAML(t, y)
+	_, err := LoadFromFile(path)
+	if err == nil {
+		t.Fatal("expected error when receiptPollMs > receiptTimeoutMs, got nil")
+	}
+	if !strings.Contains(err.Error(), "receiptPollMs") {
+		t.Errorf("error should mention receiptPollMs: %v", err)
+	}
+}
+
+// ─── Multi tests ──────────────────────────────────────────────────────────────
+
+const minimalMultiYAML = `
+rpc:
+  url: "http://127.0.0.1:8545"
+transport:
+  sendTimeoutMs: 10000
+  senderMaxIdleConnsPerHost: 256
+txModes:
+  multi:
+    kind: eth_transfer
+    keyCount: 5
+    waitForReceipt: true
+    params:
+      to: "0x4337E2176caca2eead8Da81046eB7be30B12BA3a"
+      nativeValue: "0"
+    rateMode:
+      kind: count
+      count: 30
+`
+
+func TestLoadMulti_Minimal(t *testing.T) {
+	path := writeYAML(t, minimalMultiYAML)
+	cfg, err := LoadMultiFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadMultiFromFile: unexpected error: %v", err)
+	}
+	if cfg.TxModes.Multi == nil {
+		t.Fatal("txModes.multi is nil after load")
+	}
+	if cfg.TxModes.Multi.Kind != "eth_transfer" {
+		t.Errorf("kind: got %q, want %q", cfg.TxModes.Multi.Kind, "eth_transfer")
+	}
+	if cfg.TxModes.Multi.KeyCount != 5 {
+		t.Errorf("keyCount: got %d, want 5", cfg.TxModes.Multi.KeyCount)
+	}
+	if cfg.TxModes.Multi.RateMode.Count != 30 {
+		t.Errorf("rateMode.count: got %d, want 30", cfg.TxModes.Multi.RateMode.Count)
+	}
+}
+
+func TestValidateMulti_RejectsMissingMulti(t *testing.T) {
+	y := `
+rpc:
+  url: "http://127.0.0.1:8545"
+transport:
+  sendTimeoutMs: 10000
+  senderMaxIdleConnsPerHost: 256
+`
+	path := writeYAML(t, y)
+	_, err := LoadMultiFromFile(path)
+	if err == nil {
+		t.Fatal("expected error for missing txModes.multi, got nil")
+	}
+	if !strings.Contains(err.Error(), "txModes.multi is required") {
+		t.Errorf("error should mention txModes.multi is required: %v", err)
+	}
+}
+
+func TestValidateMulti_RejectsKeyCountZero(t *testing.T) {
+	y := strings.ReplaceAll(minimalMultiYAML, "keyCount: 5", "keyCount: 0")
+	path := writeYAML(t, y)
+	_, err := LoadMultiFromFile(path)
+	if err == nil {
+		t.Fatal("expected error for keyCount=0, got nil")
+	}
+	if !strings.Contains(err.Error(), "txModes.multi.keyCount") {
+		t.Errorf("error should mention txModes.multi.keyCount: %v", err)
+	}
+}
+
+func TestValidateMulti_RejectsKeyCountTooHigh(t *testing.T) {
+	y := strings.ReplaceAll(minimalMultiYAML, "keyCount: 5", "keyCount: 2001")
+	path := writeYAML(t, y)
+	_, err := LoadMultiFromFile(path)
+	if err == nil {
+		t.Fatal("expected error for keyCount=2001, got nil")
+	}
+	if !strings.Contains(err.Error(), "txModes.multi.keyCount") {
+		t.Errorf("error should mention txModes.multi.keyCount: %v", err)
+	}
+}
+
+func TestSingleMasterKey_NoEnvFallthrough(t *testing.T) {
+	// Set the env var that sponsor mode would use
+	t.Setenv("EVM_HIVE_MASTER_KEY", "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+	path := writeYAML(t, minimalSingleYAML)
+	cfg, err := LoadSingleFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadSingleFromFile: %v", err)
+	}
+
+	key, err := cfg.SingleMasterKey()
+	if err != nil {
+		t.Fatalf("SingleMasterKey: %v", err)
+	}
+
+	// Must return the YAML value, NOT the env value
+	wantYAML := "2a80cfc562233ec8b78f923f592f6fbaae78c3f3484896227bca901f09af5ad7"
+	if key != wantYAML {
+		t.Errorf("SingleMasterKey() = %q, want YAML value %q (env var must not override single mode)", key, wantYAML)
 	}
 }

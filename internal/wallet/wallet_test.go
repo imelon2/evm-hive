@@ -114,6 +114,72 @@ func TestNonceTrackerMonotonic(t *testing.T) {
 	}
 }
 
+func TestNonceTrackerRollback(t *testing.T) {
+	var nt NonceTracker
+	if err := nt.Init(context.Background(), &mockClient{nonce: 5}, common.Address{}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	n0 := nt.Next() // 5
+	if n0 != 5 {
+		t.Fatalf("Next() = %d, want 5", n0)
+	}
+	n1 := nt.Next() // 6
+	if n1 != 6 {
+		t.Fatalf("Next() = %d, want 6", n1)
+	}
+
+	nt.Rollback() // decrement: current becomes 6 again
+
+	n2 := nt.Next() // should return 6, not 7
+	if n2 != 6 {
+		t.Errorf("after Rollback, Next() = %d, want 6", n2)
+	}
+}
+
+func TestNonceTrackerRollbackNoOpAtInit(t *testing.T) {
+	var nt NonceTracker
+	if err := nt.Init(context.Background(), &mockClient{nonce: 5}, common.Address{}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	// Rollback immediately — must be a no-op because Next() was never called.
+	nt.Rollback()
+
+	n := nt.Next()
+	if n != 5 {
+		t.Errorf("after Rollback at init, Next() = %d, want 5", n)
+	}
+}
+
+func TestNonceTrackerRollbackRace(t *testing.T) {
+	var nt NonceTracker
+	if err := nt.Init(context.Background(), &mockClient{nonce: 0}, common.Address{}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	const goroutines = 10
+	const ops = 100
+	var wg sync.WaitGroup
+	wg.Add(goroutines * 2)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < ops; j++ {
+				nt.Next()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < ops; j++ {
+				nt.Rollback()
+			}
+		}()
+	}
+	wg.Wait()
+	// Just verify no race — no assertion on final value needed.
+}
+
 func TestNonceTrackerInitOverwrites(t *testing.T) {
 	var nt NonceTracker
 

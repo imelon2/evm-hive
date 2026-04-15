@@ -1,7 +1,0 @@
-{
-  "tool_name": "Bash",
-  "tool_input_preview": "{\"command\":\"gofmt -l . ./cmd/... ./internal/... 2>&1 && echo \\\"GOFMT OK\\\"\",\"description\":\"Check gofmt formatting\"}",
-  "error": "Exit code 2\ninternal/config/config.go\ninternal/config/config_test.go\ninternal/funding/funding_test.go\ninternal/metrics/metrics.go\ninternal/runner/runner.go\ninternal/runner/runner_test.go\ninternal/sender/loop_test.go\ninternal/tui/ndjson.go\nstat ./cmd/...: no such file or directory\nstat ./internal/...: no such file or directory\n[rerun: b10]",
-  "timestamp": "2026-04-15T01:56:22.049Z",
-  "retry_count": 2
-}

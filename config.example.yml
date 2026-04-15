@@ -1,0 +1,40 @@
+rpc:
+  url: "ws://localhost:8546"     # Local anvil / hardhat
+  dialTimeoutMs: 10000
+
+transport:
+  sendTimeoutMs: 10000
+  senderMaxIdleConnsPerHost: 256
+  receiptTimeoutMs: 30000           # receipt poll timeout when waitForReceipt=true
+  receiptPollMs: 500                # receipt poll interval when waitForReceipt=true
+  progressRefreshMs: 100            # progress bar refresh interval in ms
+
+sponsor:
+  masterKey: "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"   # test-only; env EVM_HIVE_MASTER_KEY overrides
+  nativeValue: "10000000000000000"                                                  # 0.01 ETH per wallet in wei
+  multicallAddress: "0xcA11bde05977b3631167028862bE2a173976CA11"                    # canonical Multicall3
+  maxGasPerBatch: 8000000                                                           # gas cap per batch tx
+
+txModes:
+  single:
+    kind: eth_transfer
+    masterKey: "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+    waitForReceipt: true             # set true to wait for each tx receipt before the next send
+    params:
+      txType: "legacy" 
+      nativeValue: "0"   # 0.01 ETH in wei
+      to: "0x1111111111111111111111111111111111111111"
+    rateMode:
+      kind: count
+      count: 30
+  multi:
+    kind: eth_transfer
+    keyCount: 5
+    waitForReceipt: true             # set true to wait for each tx receipt before the next send
+    params:
+      txType: "legacy" 
+      nativeValue: "0"   # 0.01 ETH in wei
+      to: "0x1111111111111111111111111111111111111111"
+    rateMode:
+      kind: count
+      count: 30

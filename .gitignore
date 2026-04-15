@@ -4,3 +4,7 @@ evm-hive
 *.out
 .idea/
 .vscode/
+
+.omc/
+account/
+config.yml
