@@ -6,5 +6,7 @@ evm-hive
 .vscode/
 
 .omc/
+.claude/
 account/
 config.yml
+logs/

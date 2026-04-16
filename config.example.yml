@@ -27,6 +27,12 @@ txModes:
     rateMode:
       kind: count
       count: 30
+    # Alternative: fire one tx every N ms, no stop condition (ctrl+c to stop).
+    # With waitForReceipt: true the gap starts after each receipt; with
+    # waitForReceipt: false it starts right after the send returns.
+    # rateMode:
+    #   kind: interval
+    #   intervalMs: 1000
   multi:
     kind: eth_transfer
     keyCount: 5

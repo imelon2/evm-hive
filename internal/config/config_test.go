@@ -558,6 +558,76 @@ func TestValidateMulti_RejectsKeyCountTooHigh(t *testing.T) {
 	}
 }
 
+func TestValidateSingle_AcceptsIntervalMode(t *testing.T) {
+	y := strings.ReplaceAll(
+		minimalSingleYAML,
+		"rateMode:\n      kind: count\n      count: 10",
+		"rateMode:\n      kind: interval\n      intervalMs: 1000",
+	)
+	path := writeYAML(t, y)
+	cfg, err := LoadSingleFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadSingleFromFile: unexpected error: %v", err)
+	}
+	if cfg.TxModes.Single.RateMode.Kind != "interval" {
+		t.Errorf("kind: got %q, want interval", cfg.TxModes.Single.RateMode.Kind)
+	}
+	if cfg.TxModes.Single.RateMode.IntervalMs != 1000 {
+		t.Errorf("intervalMs: got %d, want 1000", cfg.TxModes.Single.RateMode.IntervalMs)
+	}
+}
+
+func TestValidateSingle_RejectsIntervalMissingIntervalMs(t *testing.T) {
+	y := strings.ReplaceAll(
+		minimalSingleYAML,
+		"rateMode:\n      kind: count\n      count: 10",
+		"rateMode:\n      kind: interval",
+	)
+	path := writeYAML(t, y)
+	_, err := LoadSingleFromFile(path)
+	if err == nil {
+		t.Fatal("expected error for interval kind with no intervalMs, got nil")
+	}
+	if !strings.Contains(err.Error(), "intervalMs") {
+		t.Errorf("error should mention intervalMs: %v", err)
+	}
+}
+
+func TestValidateMulti_AcceptsIntervalMode(t *testing.T) {
+	y := strings.ReplaceAll(
+		minimalMultiYAML,
+		"rateMode:\n      kind: count\n      count: 30",
+		"rateMode:\n      kind: interval\n      intervalMs: 2500",
+	)
+	path := writeYAML(t, y)
+	cfg, err := LoadMultiFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadMultiFromFile: unexpected error: %v", err)
+	}
+	if cfg.TxModes.Multi.RateMode.Kind != "interval" {
+		t.Errorf("kind: got %q, want interval", cfg.TxModes.Multi.RateMode.Kind)
+	}
+	if cfg.TxModes.Multi.RateMode.IntervalMs != 2500 {
+		t.Errorf("intervalMs: got %d, want 2500", cfg.TxModes.Multi.RateMode.IntervalMs)
+	}
+}
+
+func TestValidateMulti_RejectsIntervalMissingIntervalMs(t *testing.T) {
+	y := strings.ReplaceAll(
+		minimalMultiYAML,
+		"rateMode:\n      kind: count\n      count: 30",
+		"rateMode:\n      kind: interval",
+	)
+	path := writeYAML(t, y)
+	_, err := LoadMultiFromFile(path)
+	if err == nil {
+		t.Fatal("expected error for interval kind with no intervalMs, got nil")
+	}
+	if !strings.Contains(err.Error(), "intervalMs") {
+		t.Errorf("error should mention intervalMs: %v", err)
+	}
+}
+
 func TestSingleMasterKey_NoEnvFallthrough(t *testing.T) {
 	// Set the env var that sponsor mode would use
 	t.Setenv("EVM_HIVE_MASTER_KEY", "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")

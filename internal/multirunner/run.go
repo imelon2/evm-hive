@@ -12,11 +12,14 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/danal/evm-hive/internal/config"
-	"github.com/danal/evm-hive/internal/multitui"
+	"github.com/danal/evm-hive/internal/events"
+	"github.com/danal/evm-hive/internal/latency"
 	"github.com/danal/evm-hive/internal/rate"
 	"github.com/danal/evm-hive/internal/runnerui"
 	"github.com/danal/evm-hive/internal/sender"
+	"github.com/danal/evm-hive/internal/teatui"
 	"github.com/danal/evm-hive/internal/transport"
+	"github.com/danal/evm-hive/internal/txlog"
 	"github.com/danal/evm-hive/internal/wallet"
 )
 
@@ -45,12 +48,13 @@ var wiringPhases = []string{
 
 // Run executes the multi-wallet tx loop described by cfg.TxModes.Multi.
 // It prints a final summary line to stdout on completion.
-func Run(ctx context.Context, cfg *config.Config) error {
-	return run(ctx, cfg, "account")
+// logger may be nil; when non-nil every tx is recorded to the log file.
+func Run(ctx context.Context, cfg *config.Config, logger *txlog.Logger) error {
+	return run(ctx, cfg, "account", logger)
 }
 
 // run is the internal implementation; accountDir is injected for tests.
-func run(ctx context.Context, cfg *config.Config, accountDir string) error {
+func run(ctx context.Context, cfg *config.Config, accountDir string, logger *txlog.Logger) error {
 	start := time.Now()
 
 	// ── Phase 1: Validate multi config ───────────────────────────────────────
@@ -91,7 +95,7 @@ func run(ctx context.Context, cfg *config.Config, accountDir string) error {
 	for _, w := range wallets {
 		w := w
 		eg.Go(func() error {
-			if err := w.NonceTracker().Init(egCtx, client, w.Address()); err != nil {
+			if err := w.NonceTracker().InitConfirmed(egCtx, client, w.Address()); err != nil {
 				return fmt.Errorf("multirunner: init nonce for %s: %w", w.Address().Hex(), err)
 			}
 			return nil
@@ -119,6 +123,7 @@ func run(ctx context.Context, cfg *config.Config, accountDir string) error {
 			DurationMs: multi.RateMode.DurationMs,
 			Count:      multi.RateMode.Count,
 			TargetRps:  multi.RateMode.TargetRps,
+			IntervalMs: multi.RateMode.IntervalMs,
 		})
 		if err != nil {
 			return fmt.Errorf("multirunner: build governor[%d]: %w", i, err)
@@ -145,30 +150,40 @@ func run(ctx context.Context, cfg *config.Config, accountDir string) error {
 	case "hybrid":
 		totalPerWallet = int64(multi.RateMode.DurationMs)
 		timeMode = true
-	case "targetRps":
+	case "targetRps", "interval":
 		totalPerWallet = 0
 	}
 
 	runnerui.PrintHeader(os.Stderr, runnerui.HeaderInfo{
-		Mode:            "multi",
-		Endpoint:        cfg.RPC.URL,
-		ChainID:         chainID,
-		ProbeTxType:     txType,
-		EffectiveTxType: runnerui.EffectiveTxType(multi.Params, txType),
-		WaitForReceipt:  multi.WaitForReceipt,
-		ModeSummary:     runnerui.RateModeSummary(multi.RateMode) + " per wallet",
-		Wallets:         labels,
+		Mode:             "multi",
+		Endpoint:         cfg.RPC.URL,
+		ChainID:          chainID,
+		ProbeTxType:      txType,
+		EffectiveTxType:  runnerui.EffectiveTxType(multi.Params, txType),
+		WaitForReceipt:   multi.WaitForReceipt,
+		ReceiptTimeoutMs: cfg.Transport.ReceiptTimeoutMs,
+		ReceiptPollMs:    cfg.Transport.ReceiptPollMs,
+		ModeSummary:      runnerui.RateModeSummary(multi.RateMode) + " per wallet",
+		Wallets:          labels,
 	})
 
-	reporter := multitui.New(multitui.Config{
-		KeyCount:       len(wallets),
+	chainState := sender.NewChainState()
+	eventSink := events.NewRing(50)
+	latencyHist := latency.New(1000)
+
+	reporter := teatui.New(teatui.Config{
+		Mode:           teatui.ModeMulti,
 		Labels:         labels,
-		TotalPerWallet: totalPerWallet,
+		Total:          totalPerWallet,
 		TimeMode:       timeMode,
 		RefreshMs:      cfg.Transport.ProgressRefreshMs,
 		WaitForReceipt: multi.WaitForReceipt,
 		Writer:         os.Stderr,
-	}, metrics)
+		Multi:          metrics,
+		Chain:          chainState,
+		Events:         eventSink,
+		Latency:        latencyHist,
+	})
 
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
@@ -193,6 +208,11 @@ func run(ctx context.Context, cfg *config.Config, accountDir string) error {
 			WaitForReceipt:    multi.WaitForReceipt,
 			ReceiptTimeoutMs:  cfg.Transport.ReceiptTimeoutMs,
 			ReceiptPollMs:     cfg.Transport.ReceiptPollMs,
+			ChainState:        chainState,
+			EventSink:         eventSink,
+			Latency:           latencyHist,
+			TxLogger:             logger,
+			StopOnReceiptTimeout: multi.WaitForReceipt,
 		}, []*wallet.Wallet{w}, builder, governors[i], metrics.Shard(i))
 		if err != nil {
 			runCancel()
@@ -257,10 +277,21 @@ func run(ctx context.Context, cfg *config.Config, accountDir string) error {
 	reporter.Wait()
 
 	// ── Phase 14: Print summary ───────────────────────────────────────────────
-	elapsed := time.Since(start).Round(time.Millisecond)
-	sent, ok, fail, _ := metrics.Aggregate()
-	fmt.Fprintf(os.Stdout, "multi: wallets=%d sent=%d ok=%d fail=%d elapsed=%s\n",
-		len(wallets), sent, ok, fail, elapsed)
+	exitReason := "completed"
+	if ctx.Err() != nil {
+		exitReason = "interrupted"
+	} else if runCtx.Err() != nil {
+		exitReason = "receipt-timeout"
+	}
+	runnerui.PrintSummary(os.Stderr, runnerui.SummaryInfo{
+		Mode:       "multi",
+		Wallets:    len(wallets),
+		Snap:       metrics.Snapshot(),
+		LatSnap:    latencyHist.Snapshot(),
+		ChainState: chainState,
+		Elapsed:    time.Since(start),
+		Reason:     exitReason,
+	})
 
 	return nil
 }

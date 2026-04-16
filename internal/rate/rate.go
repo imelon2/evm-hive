@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,10 +30,11 @@ type Governor interface {
 
 // Config mirrors the config.RateModeConfig shape (decoupled to avoid import cycle).
 type Config struct {
-	Kind       string // duration | count | targetRps | hybrid
+	Kind       string // duration | count | targetRps | hybrid | interval
 	DurationMs int
 	Count      int
 	TargetRps  int
+	IntervalMs int // required for kind="interval": gap between Done and next Acquire
 }
 
 // New constructs a Governor from cfg.
@@ -66,6 +68,11 @@ func New(cfg Config) (Governor, error) {
 			rps:      newRpsGovernor(cfg.TargetRps),
 			duration: &durationGovernor{duration: time.Duration(cfg.DurationMs) * time.Millisecond},
 		}, nil
+	case "interval":
+		if cfg.IntervalMs <= 0 {
+			return nil, fmt.Errorf("rate: interval kind requires IntervalMs > 0")
+		}
+		return &intervalGovernor{interval: time.Duration(cfg.IntervalMs) * time.Millisecond}, nil
 	case "":
 		return nil, fmt.Errorf("rate: Kind must not be empty")
 	default:
@@ -206,3 +213,46 @@ func (g *hybridGovernor) Done(_ context.Context) {}
 func (g *hybridGovernor) ShouldStop() bool {
 	return g.duration.ShouldStop()
 }
+
+// ---------------------------------------------------------------------------
+// intervalGovernor — fires one tx every `interval` after the previous Done.
+// Never stops on its own: only ctx cancel terminates Acquire.
+// ---------------------------------------------------------------------------
+
+type intervalGovernor struct {
+	interval time.Duration
+	mu       sync.Mutex
+	lastDone time.Time // zero value until first Done()
+}
+
+func (g *intervalGovernor) Acquire(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	g.mu.Lock()
+	last := g.lastDone
+	g.mu.Unlock()
+	if last.IsZero() {
+		return nil
+	}
+	wait := g.interval - time.Since(last)
+	if wait <= 0 {
+		return nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (g *intervalGovernor) Done(_ context.Context) {
+	g.mu.Lock()
+	g.lastDone = time.Now()
+	g.mu.Unlock()
+}
+
+func (g *intervalGovernor) ShouldStop() bool { return false }

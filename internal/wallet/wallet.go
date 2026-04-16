@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,6 +73,24 @@ func (n *NonceTracker) Init(ctx context.Context, client interface {
 	nonce, err := client.PendingNonceAt(ctx, addr)
 	if err != nil {
 		return fmt.Errorf("wallet: fetch nonce for %s: %w", addr.Hex(), err)
+	}
+	n.mu.Lock()
+	n.current = nonce
+	n.initVal = nonce
+	n.mu.Unlock()
+	n.seeded.Store(true)
+	return nil
+}
+
+// InitConfirmed fetches the confirmed (latest-block) nonce for addr instead of
+// the pending nonce. Use this when you want to start from the last mined nonce,
+// ignoring any pending transactions in the mempool.
+func (n *NonceTracker) InitConfirmed(ctx context.Context, client interface {
+	NonceAt(ctx context.Context, account common.Address, blockNumber *big.Int) (uint64, error)
+}, addr common.Address) error {
+	nonce, err := client.NonceAt(ctx, addr, nil)
+	if err != nil {
+		return fmt.Errorf("wallet: fetch confirmed nonce for %s: %w", addr.Hex(), err)
 	}
 	n.mu.Lock()
 	n.current = nonce

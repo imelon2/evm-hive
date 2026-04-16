@@ -122,6 +122,7 @@ func TestContextCancelReturnsQuickly(t *testing.T) {
 		{Kind: "count", Count: 1000000},
 		{Kind: "targetRps", TargetRps: 1},
 		{Kind: "hybrid", TargetRps: 1, DurationMs: 10000},
+		{Kind: "interval", IntervalMs: 10000},
 	}
 
 	for _, cfg := range kinds {
@@ -170,6 +171,91 @@ func TestContextCancelReturnsQuickly(t *testing.T) {
 	}
 }
 
+func TestIntervalSpacing(t *testing.T) {
+	const intervalMs = 50
+	g, err := New(Config{Kind: "interval", IntervalMs: intervalMs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// 1st Acquire: immediate.
+	t0 := time.Now()
+	if err := g.Acquire(ctx); err != nil {
+		t.Fatalf("1st Acquire: %v", err)
+	}
+	if d := time.Since(t0); d > 20*time.Millisecond {
+		t.Fatalf("1st Acquire should be immediate, took %v", d)
+	}
+	g.Done(ctx)
+
+	// 2nd Acquire: at least intervalMs after Done.
+	t1 := time.Now()
+	if err := g.Acquire(ctx); err != nil {
+		t.Fatalf("2nd Acquire: %v", err)
+	}
+	if d := time.Since(t1); d < 45*time.Millisecond {
+		t.Fatalf("2nd Acquire should have waited ~%dms, waited %v", intervalMs, d)
+	}
+	g.Done(ctx)
+
+	// 3rd Acquire: again at least intervalMs.
+	t2 := time.Now()
+	if err := g.Acquire(ctx); err != nil {
+		t.Fatalf("3rd Acquire: %v", err)
+	}
+	if d := time.Since(t2); d < 45*time.Millisecond {
+		t.Fatalf("3rd Acquire should have waited ~%dms, waited %v", intervalMs, d)
+	}
+}
+
+func TestIntervalCancelDuringWait(t *testing.T) {
+	g, err := New(Config{Kind: "interval", IntervalMs: 5000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Prime lastDone so the next Acquire blocks on the 5s timer.
+	if err := g.Acquire(ctx); err != nil {
+		t.Fatalf("priming Acquire: %v", err)
+	}
+	g.Done(ctx)
+
+	done := make(chan error, 1)
+	go func() { done <- g.Acquire(ctx) }()
+
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Acquire did not return within 200ms after cancel")
+	}
+}
+
+func TestIntervalNeverStops(t *testing.T) {
+	g, err := New(Config{Kind: "interval", IntervalMs: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		if err := g.Acquire(ctx); err != nil {
+			t.Fatalf("cycle %d Acquire: %v", i, err)
+		}
+		g.Done(ctx)
+		if g.ShouldStop() {
+			t.Fatalf("ShouldStop true after cycle %d; interval mode must never stop", i)
+		}
+	}
+}
+
 func TestNewValidation(t *testing.T) {
 	cases := []struct {
 		name string
@@ -182,6 +268,7 @@ func TestNewValidation(t *testing.T) {
 		{"hybrid missing DurationMs", Config{Kind: "hybrid", TargetRps: 10, DurationMs: 0}},
 		{"hybrid missing TargetRps", Config{Kind: "hybrid", TargetRps: 0, DurationMs: 100}},
 		{"duration zero", Config{Kind: "duration", DurationMs: 0}},
+		{"interval zero", Config{Kind: "interval", IntervalMs: 0}},
 	}
 	for _, tc := range cases {
 		tc := tc

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/danal/evm-hive/internal/events"
+	"github.com/danal/evm-hive/internal/latency"
 	"github.com/danal/evm-hive/internal/metrics"
 	"github.com/danal/evm-hive/internal/rate"
 	"github.com/danal/evm-hive/internal/wallet"
@@ -805,5 +808,130 @@ func TestRun_ValidationRejectsInvalidConfig(t *testing.T) {
 				t.Errorf("expected error for %s, got nil", tt.name)
 			}
 		})
+	}
+}
+
+func TestRun_EmitsSendTimeoutEvent(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 1})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+	client := newFakeClient().withBlockingSend()
+	pool := makeWallets(t, 1)
+	builder := &stubBuilder{}
+	met := metrics.New()
+	sink := events.NewRing(10)
+
+	cfg := defaultCfg()
+	cfg.TxType = TxTypeLegacy
+	cfg.SendTimeoutMs = 40
+	cfg.EventSink = sink
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, met)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait() did not return within 2s")
+	}
+
+	snap := sink.Snapshot()
+	found := false
+	for _, e := range snap {
+		if e.Severity == events.SeverityWarn && strings.Contains(e.Message, "send timeout") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("expected a WARN 'send timeout' event; got %+v", snap)
+	}
+}
+
+func TestRun_RecordsLatencyWhenWaitForReceipt(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 3})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+	client := newFakeClient()
+	pool := makeWallets(t, 1)
+	builder := &stubBuilder{}
+	met := metrics.New()
+	hist := latency.New(100)
+
+	cfg := defaultCfg()
+	cfg.TxType = TxTypeLegacy
+	cfg.WaitForReceipt = true
+	cfg.ReceiptTimeoutMs = 2000
+	cfg.ReceiptPollMs = 50
+	cfg.Latency = hist
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, met)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	<-done
+
+	snap := hist.Snapshot()
+	if snap.Count != 3 {
+		t.Errorf("latency Count = %d, want 3", snap.Count)
+	}
+}
+
+func TestRun_PublishesChainStateWhenInjected(t *testing.T) {
+	gov, err := rate.New(rate.Config{Kind: "count", Count: 3})
+	if err != nil {
+		t.Fatalf("rate.New: %v", err)
+	}
+
+	client := newFakeClient()
+	pool := makeWallets(t, 1)
+	builder := &stubBuilder{}
+	met := metrics.New()
+
+	chainState := NewChainState()
+	cfg := defaultCfg()
+	cfg.TxType = TxTypeLegacy
+	cfg.ChainState = chainState
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	wait, err := Run(ctx, client, cfg, pool, builder, gov, met)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() { wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait() did not return within 2s")
+	}
+
+	if chainState.Head() == nil {
+		t.Errorf("ChainState.Head() = nil after Run; expected fake header")
+	}
+	if got := chainState.GasTipCap(); got == nil || got.Sign() == 0 {
+		t.Errorf("ChainState.GasTipCap() = %v, want non-zero", got)
+	}
+	if got := chainState.GasPrice(); got == nil || got.Sign() == 0 {
+		t.Errorf("ChainState.GasPrice() = %v, want non-zero", got)
+	}
+	if age := chainState.LastFetchAge(); age <= 0 {
+		t.Errorf("ChainState.LastFetchAge() = %v, want > 0", age)
 	}
 }

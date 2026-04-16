@@ -43,7 +43,7 @@ func TestWiringPhasesExact(t *testing.T) {
 // TestRun_RejectsMissingMulti verifies that Run errors when cfg.TxModes.Multi is nil.
 func TestRun_RejectsMissingMulti(t *testing.T) {
 	cfg := &config.Config{}
-	err := Run(context.Background(), cfg)
+	err := Run(context.Background(), cfg, nil)
 	if err == nil {
 		t.Fatal("expected error for nil txModes.multi, got nil")
 	}
@@ -83,7 +83,7 @@ func TestRun_RejectsInsufficientKeys(t *testing.T) {
 		},
 	}
 
-	err := run(context.Background(), cfg, dir)
+	err := run(context.Background(), cfg, dir, nil)
 	if err == nil {
 		t.Fatal("expected error for insufficient keys, got nil")
 	}

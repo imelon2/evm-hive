@@ -12,11 +12,14 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/danal/evm-hive/internal/config"
+	"github.com/danal/evm-hive/internal/events"
+	"github.com/danal/evm-hive/internal/latency"
 	"github.com/danal/evm-hive/internal/rate"
 	"github.com/danal/evm-hive/internal/runnerui"
 	"github.com/danal/evm-hive/internal/sender"
-	"github.com/danal/evm-hive/internal/singletui"
+	"github.com/danal/evm-hive/internal/teatui"
 	"github.com/danal/evm-hive/internal/transport"
+	"github.com/danal/evm-hive/internal/txlog"
 	"github.com/danal/evm-hive/internal/wallet"
 )
 
@@ -48,7 +51,8 @@ var wiringPhases = []string{
 
 // Run executes the single-wallet tx loop described by cfg.TxModes.Single.
 // It prints a final summary line to stdout on completion.
-func Run(ctx context.Context, cfg *config.Config) error {
+// logger may be nil; when non-nil every tx is recorded to the log file.
+func Run(ctx context.Context, cfg *config.Config, logger *txlog.Logger) error {
 	start := time.Now()
 
 	// ── Phase 1: Validate single config ──────────────────────────────────────
@@ -91,7 +95,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	w := wallet.NewFromPrivateKey(masterKey)
 
 	// ── Phase 7: Init nonce tracker ───────────────────────────────────────────
-	if err := w.NonceTracker().Init(ctx, client, w.Address()); err != nil {
+	if err := w.NonceTracker().InitConfirmed(ctx, client, w.Address()); err != nil {
 		return fmt.Errorf("singlerunner: init nonce tracker: %w", err)
 	}
 
@@ -110,6 +114,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		DurationMs: single.RateMode.DurationMs,
 		Count:      single.RateMode.Count,
 		TargetRps:  single.RateMode.TargetRps,
+		IntervalMs: single.RateMode.IntervalMs,
 	})
 	if err != nil {
 		return fmt.Errorf("singlerunner: build governor: %w", err)
@@ -123,20 +128,26 @@ func Run(ctx context.Context, cfg *config.Config) error {
 
 	// Clean header block (stderr so stdout stays clean for the final summary).
 	runnerui.PrintHeader(os.Stderr, runnerui.HeaderInfo{
-		Mode:            "single",
-		Endpoint:        cfg.RPC.URL,
-		ChainID:         chainID,
-		ProbeTxType:     txType,
-		EffectiveTxType: runnerui.EffectiveTxType(single.Params, txType),
-		WaitForReceipt:  single.WaitForReceipt,
-		ModeSummary:     runnerui.RateModeSummary(single.RateMode),
-		Wallets:         []string{singletui.ShortAddress(w.Address())},
+		Mode:             "single",
+		Endpoint:         cfg.RPC.URL,
+		ChainID:          chainID,
+		ProbeTxType:      txType,
+		EffectiveTxType:  runnerui.EffectiveTxType(single.Params, txType),
+		WaitForReceipt:   single.WaitForReceipt,
+		ReceiptTimeoutMs: cfg.Transport.ReceiptTimeoutMs,
+		ReceiptPollMs:    cfg.Transport.ReceiptPollMs,
+		ModeSummary:      runnerui.RateModeSummary(single.RateMode),
+		Wallets:          []string{teatui.ShortAddress(w.Address())},
 	})
 
 	// ── Phase 12: Start sender loop ───────────────────────────────────────────
 	// Hard-cap inflightPerWallet=1: single-wallet nonce is serial.
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
+
+	chainState := sender.NewChainState()
+	eventSink := events.NewRing(50)
+	latencyHist := latency.New(1000)
 
 	senderWait, err := sender.Run(runCtx, client, sender.LoopConfig{
 		ChainID:           chainID,
@@ -148,6 +159,11 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		WaitForReceipt:    cfg.TxModes.Single.WaitForReceipt,
 		ReceiptTimeoutMs:  cfg.Transport.ReceiptTimeoutMs,
 		ReceiptPollMs:     cfg.Transport.ReceiptPollMs,
+		ChainState:        chainState,
+		EventSink:         eventSink,
+		Latency:           latencyHist,
+		TxLogger:             logger,
+		StopOnReceiptTimeout: single.WaitForReceipt,
 	}, []*wallet.Wallet{w}, builder, gov, metrics)
 	if err != nil {
 		return fmt.Errorf("singlerunner: start sender loop: %w", err)
@@ -165,17 +181,22 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	case "hybrid":
 		total = int64(single.RateMode.DurationMs)
 		timeMode = true
-	case "targetRps":
+	case "targetRps", "interval":
 		total = 0
 	}
-	reporter := singletui.New(singletui.Config{
-		Label:          singletui.ShortAddress(w.Address()),
+	reporter := teatui.New(teatui.Config{
+		Mode:           teatui.ModeSingle,
+		Label:          teatui.ShortAddress(w.Address()),
 		Total:          total,
 		TimeMode:       timeMode,
 		RefreshMs:      cfg.Transport.ProgressRefreshMs,
 		WaitForReceipt: single.WaitForReceipt,
 		Writer:         os.Stderr,
-	}, metrics)
+		Single:         metrics,
+		Chain:          chainState,
+		Events:         eventSink,
+		Latency:        latencyHist,
+	})
 	if err := reporter.Start(runCtx); err != nil {
 		return fmt.Errorf("singlerunner: start progress reporter: %w", err)
 	}
@@ -228,9 +249,20 @@ func Run(ctx context.Context, cfg *config.Config) error {
 	reporter.Wait()
 
 	// ── Phase 17: Print summary ───────────────────────────────────────────────
-	elapsed := time.Since(start).Round(time.Millisecond)
-	fmt.Fprintf(os.Stdout, "single: sent=%d ok=%d fail=%d elapsed=%s\n",
-		metrics.Sent(), metrics.Ok(), metrics.Fail(), elapsed)
+	exitReason := "completed"
+	if ctx.Err() != nil {
+		exitReason = "interrupted"
+	} else if runCtx.Err() != nil {
+		exitReason = "receipt-timeout"
+	}
+	runnerui.PrintSummary(os.Stderr, runnerui.SummaryInfo{
+		Mode:       "single",
+		Snap:       metrics.Snapshot(),
+		LatSnap:    latencyHist.Snapshot(),
+		ChainState: chainState,
+		Elapsed:    time.Since(start),
+		Reason:     exitReason,
+	})
 
 	return nil
 }

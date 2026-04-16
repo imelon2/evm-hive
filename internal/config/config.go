@@ -70,10 +70,11 @@ type TxModeConfig struct {
 
 // RateModeConfig is a reusable DTO used by rate.New.
 type RateModeConfig struct {
-	Kind       string `yaml:"kind"`       // duration | count | targetRps | hybrid
+	Kind       string `yaml:"kind"`       // duration | count | targetRps | hybrid | interval
 	DurationMs int    `yaml:"durationMs"` // required for duration/hybrid
 	Count      int    `yaml:"count"`      // required for count
 	TargetRps  int    `yaml:"targetRps"`  // required for targetRps/hybrid
+	IntervalMs int    `yaml:"intervalMs"` // required for interval
 }
 
 // SingleTxConfig holds configuration for the single-wallet tx loop subcommand.
@@ -225,6 +226,7 @@ var validRateModeKinds = map[string]bool{
 	"count":     true,
 	"targetRps": true,
 	"hybrid":    true,
+	"interval":  true,
 }
 
 func validate(cfg *Config) error {
@@ -329,7 +331,7 @@ func validateRPCURL(rpcURL string, errs *[]error) {
 // validateRateModeConfig checks the RateModeConfig sub-struct with the given field prefix.
 func validateRateModeConfig(rm RateModeConfig, prefix string, errs *[]error) {
 	if !validRateModeKinds[rm.Kind] {
-		*errs = append(*errs, fmt.Errorf("field %s.kind: invalid value %q, must be one of duration, count, targetRps, hybrid", prefix, rm.Kind))
+		*errs = append(*errs, fmt.Errorf("field %s.kind: invalid value %q, must be one of duration, count, targetRps, hybrid, interval", prefix, rm.Kind))
 		return
 	}
 	switch rm.Kind {
@@ -351,6 +353,10 @@ func validateRateModeConfig(rm RateModeConfig, prefix string, errs *[]error) {
 		}
 		if rm.DurationMs <= 0 {
 			*errs = append(*errs, fmt.Errorf("field %s.durationMs: must be > 0 for kind \"hybrid\", got %d", prefix, rm.DurationMs))
+		}
+	case "interval":
+		if rm.IntervalMs <= 0 {
+			*errs = append(*errs, fmt.Errorf("field %s.intervalMs: must be > 0 for kind \"interval\", got %d", prefix, rm.IntervalMs))
 		}
 	}
 }

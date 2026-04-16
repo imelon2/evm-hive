@@ -45,7 +45,7 @@ func TestWiringPhasesExact(t *testing.T) {
 func TestRun_RejectsMissingSingle(t *testing.T) {
 	cfg := &config.Config{}
 	// TxModes.Single is nil by default
-	err := Run(context.Background(), cfg)
+	err := Run(context.Background(), cfg, nil)
 	if err == nil {
 		t.Fatal("expected error for nil txModes.single, got nil")
 	}
@@ -62,7 +62,7 @@ func TestRun_RejectsMissingMasterKey(t *testing.T) {
 			},
 		},
 	}
-	err := Run(context.Background(), cfg)
+	err := Run(context.Background(), cfg, nil)
 	if err == nil {
 		t.Fatal("expected error for empty masterKey, got nil")
 	}

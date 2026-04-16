@@ -3,6 +3,7 @@
 package metrics
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,9 +28,12 @@ type Metrics struct {
 	okTotal   atomic.Uint64
 	failTotal atomic.Uint64
 
-	// sliding RPS window
-	mu      sync.Mutex // guards bucket reset (CAS-equivalent for multi-writer safety)
+	startedAt time.Time
+
+	// sliding RPS window; mu also guards peakRps.
+	mu      sync.Mutex
 	buckets [rpsNumBuckets]rpsBucket
+	peakRps float64
 
 	// read-RPC counters
 	readMu   sync.RWMutex
@@ -37,11 +41,13 @@ type Metrics struct {
 	readFail map[string]*atomic.Uint64
 }
 
-// New constructs a zero-value Metrics ready for use.
+// New constructs a zero-value Metrics ready for use. The "since start" clock
+// used for RpsAvg begins here.
 func New() *Metrics {
 	return &Metrics{
-		readOk:   make(map[string]*atomic.Uint64),
-		readFail: make(map[string]*atomic.Uint64),
+		startedAt: time.Now(),
+		readOk:    make(map[string]*atomic.Uint64),
+		readFail:  make(map[string]*atomic.Uint64),
 	}
 }
 
@@ -155,6 +161,18 @@ func (m *Metrics) Snapshot() Snapshot {
 		s.RpsNow = float64(totalCount) / spanS
 	}
 
+	m.mu.Lock()
+	if s.RpsNow > m.peakRps {
+		m.peakRps = s.RpsNow
+	}
+	s.RpsPeak = m.peakRps
+	m.mu.Unlock()
+
+	elapsed := time.Since(m.startedAt).Seconds()
+	if elapsed > 0 {
+		s.RpsAvg = float64(s.SentTotal) / elapsed
+	}
+
 	m.readMu.RLock()
 	s.ReadCalls = make(map[string]uint64, len(m.readOk))
 	for k, v := range m.readOk {
@@ -175,6 +193,18 @@ type Snapshot struct {
 	OkTotal   uint64
 	FailTotal uint64
 	RpsNow    float64           // sliding 1 s window
+	RpsAvg    float64           // SentTotal / elapsed-since-New
+	RpsPeak   float64           // max RpsNow observed across prior Snapshot calls
 	ReadCalls map[string]uint64 // ok per method
 	ReadFails map[string]uint64 // fail per method
+}
+
+// SuccessRate returns OkTotal / (OkTotal+FailTotal) * 100. Returns NaN when
+// no tx has completed yet so callers can choose how to display the empty state.
+func (s Snapshot) SuccessRate() float64 {
+	done := s.OkTotal + s.FailTotal
+	if done == 0 {
+		return math.NaN()
+	}
+	return float64(s.OkTotal) / float64(done) * 100
 }
