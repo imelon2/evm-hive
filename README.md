@@ -1,269 +1,247 @@
-# evm-hive
+<div align="center">
 
-## What it is
+# `evm-hive`
 
-`evm-hive` is a Go CLI for parallel EVM transaction stress-testing. It derives a pool of HD wallets from a BIP-39 mnemonic, funds them from a master key via direct transfers or Multicall3, and then fires configurable transaction workloads (native ETH transfer, ERC-20 transfer, raw calldata, or contract deploy) at a target rate. A concurrent read-RPC scheduler fires JSON-RPC polling tasks on a dedicated HTTP client, independent of the sender path. Live metrics are displayed in a `tview` TUI when stdout is a TTY, or emitted as NDJSON when piped. The tool is purely a load generator and counter — it never evaluates or asserts on results.
+### parallel EVM transaction stress tool with a live dashboard
 
-## Non-goals
+*one binary · single or multi wallet · bubbletea TUI · NDJSON tx logs · zero telemetry*
 
-- Metrics export (Prometheus, OpenTelemetry, Datadog).
-- Multi-endpoint or multi-chain fan-out.
-- Runtime wallet top-up after depletion.
-- Built-in pass/fail SLO judgment (see `docs/qa-smoke.md` for QA smoke signals).
-- Transaction receipt waiting or confirmation tracking beyond funding.
+[![go](https://img.shields.io/badge/go-1.24+-00ADD8?style=for-the-badge&logo=go)](https://go.dev)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge)](./LICENSE)
+[![tui](https://img.shields.io/badge/TUI-bubbletea-FF75B7?style=for-the-badge)](https://github.com/charmbracelet/bubbletea)
 
-## Install
-
-```bash
-# From source
-go build ./cmd/evm-hive
-
-# Or install to $GOPATH/bin
+```sh
 go install github.com/danal/evm-hive/cmd/evm-hive@latest
 ```
 
-## Quickstart
+</div>
 
-```bash
-# 1. Start a local anvil node (https://book.getfoundry.sh/anvil/)
+---
+
+## 🎬 See it
+
+```
+ ⬡ evm-hive multi
+────────────────────────────────────────────────────────────
+ Endpoint ws://127.0.0.1:8546 │ Chain 1337 (local)
+ TxType   legacy (override)   │ Receipt on (30s timeout, 3s poll)
+ Mode     count=30 per wallet
+ wallets(5)  0xdD62..F50D, 0xfA3A..2813, 0x3664..8074, ...
+────────────────────────────────────────────────────────────
+
+── Progress ────────────────────────────────────────────────
+ 0xdD62..F50D (8/30) ████████░░░░░░░░░░░░░░░ 1.2s │ 1.8s │ 45.0s
+ 0xfA3A..2813 (8/30) ████████░░░░░░░░░░░░░░░ 0.9s │ 1.7s │ 42.5s
+   ...
+
+── Stats ───────────────────────────────────────────────────
+ RPS now 12.5 │ avg 10.0 │ peak 15.0
+ TX  sent 40 │ ok 38 │ fail 2 │ success 95.00%
+
+── Chain ───────────────────────────────────────────────────
+ Block #42 (2.0s) │ BaseFee 1.00 gwei │ Tip 1.50 gwei │ GasPrice 2.00 gwei
+
+── Latency ─────────────────────────────────────────────────
+ p50 120ms │ p95 400ms │ max 900ms │ 38 samples
+
+── Events ──────────────────────────────────────────────────
+ 10:38:18 ⚠  0xfA3A..2813 send timeout
+ 10:38:24 ✗  0x3664..8074 receipt status=0
+
+────────────────────────────────────────────────────────────
+ Elapsed 9.0s │ ETA 4m 21s
+```
+
+---
+
+## Why `evm-hive`?
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+### ⚡ Built for load
+
+Per-wallet goroutines, token-bucket rate governor, in-flight semaphore. Hit a target RPS, a fixed count, a duration, or just one every N seconds.
+
+</td>
+<td width="33%" valign="top">
+
+### 📊 Dashboard that tells you why
+
+RPS now/avg/peak · success% with threshold colors · p50/p95/max latency · chain block/baseFee/gas · recent events feed (send timeout, receipt fail, nonce rollback).
+
+</td>
+<td width="33%" valign="top">
+
+### 🛡 Safe defaults
+
+Starts from confirmed nonce (no pending-mempool drift). Stops the loop on receipt timeout instead of cascading stuck txs. `-logs` writes every tx to NDJSON for post-hoc analysis.
+
+</td>
+</tr>
+</table>
+
+---
+
+## 30-second tour
+
+```sh
+# Multi-wallet: 5 wallets × 30 txs
+./evm-hive multi -config config.yml
+
+# Single-wallet: one master key, run count/duration/interval/targetRps
+./evm-hive single -config config.yml
+
+# Fund N derived wallets from a master key (Multicall3-batched)
+./evm-hive sponsor -config config.yml
+
+# Generate test private keys (writes to account/privatekey)
+./evm-hive gw -n 10
+
+# Log every tx to logs/multi_<timestamp>.jsonl
+./evm-hive multi -logs
+```
+
+---
+
+## Five rate modes
+
+| `kind` | Required | Behavior |
+|---|---|---|
+| `count` | `count` | Stop after N txs per wallet |
+| `duration` | `durationMs` | Run for D ms then stop |
+| `targetRps` | `targetRps` | Hold R RPS per wallet until Ctrl+C |
+| `hybrid` | `targetRps` + `durationMs` | R RPS for D ms |
+| `interval` | `intervalMs` | Fire one tx every N ms (waits for receipt/send) |
+
+---
+
+## Install
+
+### From source
+
+```sh
+git clone https://github.com/imelon2/evm-hive
+cd evm-hive
+go build -o evm-hive ./cmd/evm-hive/
+```
+
+### From Go toolchain
+
+```sh
+go install github.com/danal/evm-hive/cmd/evm-hive@latest
+```
+
+### First-time setup
+
+```sh
+# 1. Start a local anvil node
 anvil
 
-# 2. Export the anvil default master key (account 0)
+# 2. Copy the example config and edit
+cp config.example.yml config.yml
+
+# 3. Set your master key via env (recommended; never commit secrets)
 export EVM_HIVE_MASTER_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
 
-# 3. Run with an example config
-evm-hive --config configs/example-eth.yml
-
-# 4. Pipe to suppress TUI and emit NDJSON instead
-evm-hive --config configs/example-eth.yml | cat
+# 4. Run
+./evm-hive single -config config.yml
 ```
 
-## Config schema reference
+---
 
-All configuration is in a single YAML file passed via `--config`. The top-level keys are:
+## Flags
 
-### `rpc`
+<details>
+<summary><b>All subcommand flags</b></summary>
 
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `url` | string | — | **Required.** HTTP(S) JSON-RPC endpoint URL. |
-| `dialTimeoutMs` | int | `10000` | Dial timeout in milliseconds. |
-
-### `transport`
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `sendTimeoutMs` | int | `10000` | Per-`SendTransaction` context deadline in ms. |
-| `inflightPerWallet` | int | `1` | Max concurrent in-flight sends per wallet goroutine. |
-| `readMaxIdleConnsPerHost` | int | `32` | `MaxIdleConnsPerHost` for the read-RPC HTTP client. |
-| `senderMaxIdleConnsPerHost` | int | `256` | `MaxIdleConnsPerHost` for the sender HTTP client. |
-
-### `walletPool`
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `seed` | string | — | BIP-39 mnemonic or raw hex seed. Overridden by `EVM_HIVE_SEED` env var. |
-| `size` | int | — | **Required.** Number of wallets to derive. Must be in `[1, 2000]`. |
-| `multicallThreshold` | int | `10` | Pool sizes above this use Multicall3; at or below use direct transfers. |
-
-### `funding`
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `masterKeyEnvVar` | string | `EVM_HIVE_MASTER_KEY` | Name of the env var holding the master private key (0x-hex). |
-| `nativeValue` | string | — | **Required.** Wei per wallet (decimal integer string). |
-| `erc20` | object | omitted | Optional ERC-20 top-up. Sub-fields: `contract` (address), `amount` (decimal string). |
-| `multicallAddress` | string | `0xcA11bde05977b3631167028862bE2a173976CA11` | Multicall3 contract address. |
-| `maxGasPerBatch` | uint64 | `8000000` | Gas cap per Multicall3 batch tx. Must be `> 21000`. |
-| `multicallThreshold` | int | `10` | Same semantics as `walletPool.multicallThreshold` but for the funding phase. |
-
-### `txMode`
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `kind` | string | — | **Required.** One of `eth_transfer`, `erc20_transfer`, `raw_call`, `deploy`. |
-| `params` | map | — | Kind-specific parameters (see table below). All values must be strings. |
-| `prebuild` | bool | `false` | Pre-sign all transactions before sending. Only valid when `rateMode.kind=count`. |
-
-**`txMode.params` required keys by kind:**
-
-| `kind` | Required keys | Notes |
+| Flag | Subcommand | Description |
 |---|---|---|
-| `eth_transfer` | `to`, `value` | `value` in wei (decimal string). |
-| `erc20_transfer` | `contract`, `to`, `amount` | `amount` in token base units (decimal string). |
-| `raw_call` | `to`, `data` | `data` is 0x-hex calldata. Optional: `value` (wei), `gas` (gas limit). |
-| `deploy` | `bytecode` | `bytecode` is 0x-hex compiled contract bytecode. |
+| `-config <path>` | all | YAML config path (default `config.yml`) |
+| `-logs` | `single`, `multi` | Write per-tx NDJSON to `logs/<mode>_<timestamp>.jsonl` |
+| `-n <int>` | `gw` | Number of private keys to generate |
 
-### `rateMode`
+Run `./evm-hive <subcmd> --help` for the current list.
 
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `kind` | string | — | **Required.** One of `duration`, `count`, `targetRps`, `hybrid`. |
-| `durationMs` | int | — | Wall-clock run duration in ms. Required for `duration` and `hybrid`. |
-| `count` | int | — | Total transactions to send. Required for `count`. |
-| `targetRps` | int | — | Target sends per second (token-bucket). Required for `targetRps` and `hybrid`. |
+</details>
 
-### `readRpcTasks`
+<details>
+<summary><b>Environment variables</b></summary>
 
-A list of read-RPC polling tasks. Each task fires on its own goroutine using a dedicated HTTP client.
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `method` | string | — | **Required.** JSON-RPC method name (e.g. `eth_blockNumber`). |
-| `intervalMs` | int | — | **Required.** Polling interval in milliseconds. Must be `> 0`. |
-| `args` | map | `{}` | Key-value arguments passed to the RPC call. Values may contain template placeholders. |
-
-### `tui`
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `refreshMs` | int | `500` | TUI / NDJSON refresh interval in ms. |
-
-### `runtime`
-
-| Field | Type | Default | Description |
-|---|---|---|---|
-| `gracefulDrainSeconds` | int | `5` | Seconds allowed for in-flight txs to drain after stop signal. |
-
-## Env-var overrides
-
-| Env var | Overrides | Description |
+| Var | Overrides | Note |
 |---|---|---|
-| `EVM_HIVE_MASTER_KEY` | `funding.masterKeyEnvVar` target | Master private key (0x-hex). **Takes precedence** over the inline `funding.masterKey` YAML field when set and non-empty. |
-| `EVM_HIVE_SEED` | `walletPool.seed` | Wallet-pool mnemonic or raw seed. Wins over any YAML value if set. |
+| `EVM_HIVE_MASTER_KEY` | `sponsor.masterKey` | Takes precedence over YAML; keep prod keys out of config |
+| `EVM_HIVE_SEED` | `walletPool.seed` | Wallet-pool mnemonic |
 
-**Master key precedence:** env var (`EVM_HIVE_MASTER_KEY` or custom `funding.masterKeyEnvVar`) → inline `funding.masterKey` in YAML → error. The env-var always wins if set, keeping production-leaning ops safe.
+</details>
 
-## Wallet derivation
+---
 
-Wallets are derived deterministically via BIP-32 HD key derivation at path:
+## Exit summary
 
-```
-m/44'/60'/0'/0/{i}   where i ∈ [0, size-1]
-```
-
-The same `seed` always produces the same ordered address list. This is a testable acceptance criterion: `go test ./internal/wallet/... -run TestDeterministicDerivation`.
-
-Override the seed at runtime with `export EVM_HIVE_SEED=<mnemonic>` to avoid committing mnemonics in config files.
-
-## Funding and Multicall3
-
-When `walletPool.size <= funding.multicallThreshold` (default 10), the funding phase sends individual native transfers from the master key — one per wallet, awaiting each receipt.
-
-When `size > multicallThreshold`, evm-hive batches transfers through the canonical **Multicall3** contract (`0xcA11bde05977b3631167028862bE2a173976CA11`) using a greedy batch splitter:
+Every run ends with a color-coded summary:
 
 ```
-batchSize = min(250, gasFit)
+────────────────────────────────────────────────────────────
+ ⬡ Summary — completed
+────────────────────────────────────────────────────────────
+ Mode    multi (5 wallets) │ Elapsed 40.0s
+ TX      sent 150 │ ok 148 │ fail 2 │ success 98.67%
+ RPS     avg 3.75 │ peak 4.80
+ Latency p50 1.6s │ p95 2.0s │ max 3.1s │ 148 samples
+ Chain   #799 (age=18ms)
+────────────────────────────────────────────────────────────
 ```
 
-where:
-- `250` is the hard calldata cap (`MulticallBatchCap` constant — never configurable).
-- `gasFit` is derived from a one-shot `eth_estimateGas` on a 10-call trial batch, extrapolated against `funding.maxGasPerBatch`.
+Reason variants: `completed` · `interrupted` (Ctrl+C) · `receipt-timeout` · `drain-timeout`.
 
-Each Multicall3 tx is sent serially from the master key (nonce-safe). All receipts must confirm before wallet nonce trackers are initialized.
+---
 
-**Example:** with `maxGasPerBatch` that fits 100 calls and a pool of 250 wallets, the splitter produces 3 batches (100 + 100 + 50), not 1.
+## TX log format (`-logs`)
 
-## Rate modes
+Each line is one JSON object, one tx:
 
-| `kind` | Required fields | Behavior |
-|---|---|---|
-| `duration` | `durationMs` | Run for `durationMs` ms, then stop. |
-| `count` | `count` | Stop after `count` transactions dispatched across all wallets. |
-| `targetRps` | `targetRps` | Token-bucket governor holds target RPS; runs until SIGINT. |
-| `hybrid` | `targetRps`, `durationMs` | Token-bucket RPS cap **and** wall-clock deadline — whichever fires first stops the run. |
+```json
+{"ts":"2026-04-16T10:38:17.123+09:00","wallet":"0xdD62..F50D","txHash":"0xabc...","status":"ok","latencyMs":1234,"nonce":42}
+```
 
-## Read-RPC tasks
+Statuses: `ok` · `fail` · `timeout`. Analyze with `jq`, `pandas`, DuckDB, anything.
 
-Each entry in `readRpcTasks` runs on a dedicated goroutine using a **separate** `rpc.Client` and `http.Client` from the sender path. Read ticks continue firing even when senders are saturated.
+---
 
-### Template placeholders
+## Docs
 
-Use these in `args` values:
-
-| Placeholder | Resolves to |
+| Topic | Link |
 |---|---|
-| `{{latest}}` | The string `"latest"` (current chain head tag). |
-| `{{latest-N}}` | Hex block number of `(currentHead - N)`. |
-| `{{randomBlockInLastK}}` | A random block number within the last K blocks; RNG is seeded by `walletPool.seed` for reproducibility. |
-| `{{fromConfig:KEY}}` | The string value of top-level config key `KEY`. |
+| **Config reference** (all `config.yml` fields) | [docs/config-ko.md](docs/config-ko.md) |
+| **TUI output guide** (dashboard sections line-by-line) | [docs/tui-output-ko.md](docs/tui-output-ko.md) |
+| **QA smoke thresholds** | [docs/qa-smoke.md](docs/qa-smoke.md) |
 
-**Example:**
+---
 
-```yaml
-readRpcTasks:
-  - method: eth_blockNumber
-    intervalMs: 200
-    args: {}
+## How it stays small
 
-  - method: eth_getBlockByNumber
-    intervalMs: 500
-    args:
-      "0": "{{latest}}"
-      "1": "false"
+- **Go**, single static binary, ~15 MB. No config daemon, no telemetry, no metrics endpoints.
+- **bubbletea + lipgloss** for the dashboard — no ncurses.
+- **Per-wallet goroutines** with a shared rate governor. Chain head + gas hints refresh every 2 s.
+- **Confirmed-nonce init** and **stop-on-receipt-timeout** keep public-testnet runs from cascading into stuck mempools.
+- **NDJSON** logs for post-hoc analysis — no database, no cluster.
 
-  - method: eth_getLogs
-    intervalMs: 1000
-    args:
-      fromBlock: "{{latest-10}}"
-      toBlock: "{{latest}}"
-      topics: ""
-```
+---
 
-## Output modes
+## Roadmap
 
-### TTY mode (interactive terminal)
+- [ ] Event feed persistence (full run → `logs/<mode>_<timestamp>.events.jsonl`)
+- [ ] Keyboard navigation (scroll per-wallet rows, pause/resume)
+- [ ] Latency histogram export (HDR format for long runs)
+- [ ] Multi-endpoint fan-out
+- [ ] Grafana-friendly Prometheus exporter (opt-in)
 
-When stdout is a TTY, `evm-hive` renders a live `tview` dashboard refreshed every `tui.refreshMs` ms. The dashboard displays:
+---
 
-- Chain ID and RPC endpoint
-- Detected tx type (`eip1559` or `legacy`) with reason
-- `sent`, `ok`, `fail` counters
-- Current RPS (1 s sliding window)
-- Per-method read-RPC call and fail counts
+<div align="center">
 
-### Non-TTY mode (piped / CI)
+**MIT** · built for internal EVM stress testing · contributions welcome
 
-When stdout is **not** a TTY (e.g. piped to `cat`, `jq`, or a log collector), the TUI is skipped and one NDJSON line is written per `tui.refreshMs` interval:
-
-```json
-{"ts":"2024-01-15T10:00:01.234Z","chainId":31337,"endpoint":"http://127.0.0.1:8545","txType":"eip1559","sent":150,"ok":148,"fail":2,"currentRps":98.4,"readCalls":{"eth_blockNumber":25,"eth_getBlockByNumber":10},"readFails":{}}
-```
-
-After all goroutines exit, a final summary line is printed to stdout:
-
-```json
-{"event":"final","sent":500,"ok":497,"fail":3,"elapsedMs":5123,"exitReason":"count_reached"}
-```
-
-## Graceful stop
-
-Send `SIGINT` (Ctrl+C) or `SIGTERM` to begin graceful shutdown:
-
-1. Root context is cancelled — all wallet goroutines and read-RPC goroutines see `ctx.Done()`.
-2. In-flight `SendTransaction` calls have up to `transport.sendTimeoutMs` ms to complete.
-3. The runner waits up to `runtime.gracefulDrainSeconds` for all goroutines to exit.
-4. TUI is stopped / NDJSON emitter exits.
-5. Final summary line is printed to stdout.
-
-**Exit codes:**
-- `0` — clean stop (count reached, duration elapsed, or graceful drain completed).
-- `2` — drain timeout exceeded (`gracefulDrainSeconds` elapsed with goroutines still running).
-
-## Security warning
-
-The `walletPool.seed` in example configs is the canonical hardhat/anvil test mnemonic — it is public knowledge and controls only test accounts. **Never use a production mnemonic or private key in a config file committed to version control.**
-
-Prefer env-var overrides for all secrets:
-
-```bash
-export EVM_HIVE_MASTER_KEY=0x<your-key>
-export EVM_HIVE_SEED="your twelve word mnemonic phrase here ..."
-evm-hive --config configs/example-eth.yml
-```
-
-The `funding.masterKeyEnvVar` field names the env var to read — the key value itself is never stored in YAML.
-
-## Non-AC smoke thresholds
-
-See [`docs/qa-smoke.md`](docs/qa-smoke.md) for QA smoke signal definitions (rate accuracy ±10%, read-RPC interval drift ±5%). These are observational guidelines, not part of the tool's acceptance contract.
+</div>
